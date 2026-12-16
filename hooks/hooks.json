@@ -1,0 +1,11 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/bin/signoff\" hook-session-start", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

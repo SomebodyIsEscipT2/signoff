@@ -1,0 +1,7 @@
+{
+  "name": "signoff",
+  "owner": { "name": "VPoint Industries" },
+  "plugins": [
+    { "name": "signoff", "source": "./", "description": "AI agents keep working your task queue; a second AI reviews; you approve." }
+  ]
+}

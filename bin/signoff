@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""signoff: a task queue that AI agents keep working through while you're away.
+
+Every task is built in its own git worktree, checked by a different AI, and
+waits in your inbox until you approve it. Nothing merges without you.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STATUSES = ["queued", "building", "reviewing", "ready", "needs-you", "approved", "dropped"]
+FIELDS = ["id", "title", "status", "attempts", "branch", "created", "updated"]
+MAX_ATTEMPTS = 3
+DIFF_LIMIT = 60000
+
+
+class SignoffError(Exception):
+    pass
+
+
+# ---------- git helpers ----------
+
+def git(args, cwd, check=True):
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise SignoffError(f"git {' '.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
+    return p.stdout.strip()
+
+
+def main_root(start="."):
+    """Root of the main checkout, even when called from inside a task worktree."""
+    try:
+        common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], start)
+    except (SignoffError, FileNotFoundError):
+        raise SignoffError("not inside a git repository")
+    common = Path(common)
+    if common.name != ".git":
+        raise SignoffError("bare repositories are not supported")
+    return common.parent
+
+
+def now():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def slugify(text):
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return s[:40].strip("-") or "task"
+
+
+# ---------- storage ----------
+
+class Queue:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.dir = self.root / ".signoff"
+        self.tasks_dir = self.dir / "tasks"
+        self.wt_dir = self.dir / "worktrees"
+        self.config_path = self.dir / "config.json"
+
+    @classmethod
+    def find(cls, start="."):
+        q = cls(main_root(start))
+        if not q.config_path.exists():
+            raise SignoffError("no signoff queue here yet. Run: signoff init")
+        return q
+
+    # config
+    def config(self):
+        return json.loads(self.config_path.read_text())
+
+    def save_config(self, cfg):
+        self.config_path.write_text(json.dumps(cfg, indent=2) + "\n")
+
+    def init(self, base=None, builder="claude", reviewer=None, test_cmd=""):
+        self.tasks_dir.mkdir(parents=True, exist_ok=True)
+        self.wt_dir.mkdir(parents=True, exist_ok=True)
+        exclude = self.root / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        lines = exclude.read_text().splitlines() if exclude.exists() else []
+        if ".signoff/" not in lines:
+            with exclude.open("a") as f:
+                f.write(("\n" if lines and lines[-1] else "") + ".signoff/\n")
+        if self.config_path.exists():
+            return self.config()
+        if not base:
+            base = git(["rev-parse", "--abbrev-ref", "HEAD"], self.root)
+            if base == "HEAD":
+                raise SignoffError("you're not on a branch; pass --base")
+        cfg = {
+            "base_branch": base,
+            "builder": builder,
+            "reviewer": reviewer or ("codex" if builder == "claude" else "claude"),
+            "test_cmd": test_cmd,
+            "timeout_minutes": 45,
+        }
+        self.save_config(cfg)
+        return cfg
+
+    # tasks
+    def path_for(self, tid):
+        matches = sorted(self.tasks_dir.glob(f"{int(tid):03d}-*.md"))
+        if not matches:
+            raise SignoffError(f"no task #{tid}")
+        return matches[0]
+
+    def load(self, tid):
+        return parse_task(self.path_for(tid).read_text())
+
+    def save(self, task):
+        task["updated"] = now()
+        path = None
+        try:
+            path = self.path_for(task["id"])
+        except SignoffError:
+            path = self.tasks_dir / f"{int(task['id']):03d}-{slugify(task['title'])}.md"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(render_task(task))
+        tmp.replace(path)
+
+    def all(self):
+        return [parse_task(p.read_text()) for p in sorted(self.tasks_dir.glob("*.md"))]
+
+    def next_id(self):
+        ids = [int(t["id"]) for t in self.all()]
+        return (max(ids) + 1) if ids else 1
+
+    def add(self, title, done_when, goal=""):
+        if not title.strip():
+            raise SignoffError("a task needs a title")
+        if not done_when.strip():
+            raise SignoffError("a task needs a 'done when' so the reviewer can check it")
+        tid = self.next_id()
+        t = {
+            "id": str(tid), "title": title.strip(), "status": "queued", "attempts": "0",
+            "branch": f"signoff/{tid:03d}-{slugify(title)}", "created": now(), "updated": "",
+            "goal": goal.strip() or title.strip(), "done_when": done_when.strip(), "history": [],
+        }
+        log(t, "added")
+        self.save(t)
+        return t
+
+    def worktree_path(self, task):
+        return self.wt_dir / f"{int(task['id']):03d}"
+
+
+def parse_task(text):
+    t = {"history": [], "goal": "", "done_when": ""}
+    m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
+    if not m:
+        raise SignoffError("task file is damaged (no header)")
+    for line in m.group(1).splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            t[k.strip()] = v.strip()
+    sections = re.split(r"^## ", m.group(2), flags=re.M)
+    for s in sections:
+        head, _, body = s.partition("\n")
+        head = head.strip().lower()
+        if head == "goal":
+            t["goal"] = body.strip()
+        elif head == "done when":
+            t["done_when"] = body.strip()
+        elif head == "history":
+            t["history"] = [l[2:] for l in body.strip().splitlines() if l.startswith("- ")]
+    return t
+
+
+def render_task(t):
+    head = "\n".join(f"{k}: {t.get(k, '')}" for k in FIELDS)
+    hist = "\n".join(f"- {h}" for h in t["history"])
+    return f"---\n{head}\n---\n## Goal\n{t['goal']}\n\n## Done when\n{t['done_when']}\n\n## History\n{hist}\n"
+
+
+def log(task, msg):
+    msg = " ".join(str(msg).split())
+    task["history"].append(f"{now()} {msg}")
+
+
+def require(task, *statuses):
+    if task["status"] not in statuses:
+        raise SignoffError(f"task #{task['id']} is {task['status']}, expected {' or '.join(statuses)}")
+
+
+# ---------- task lifecycle ----------
+
+def claim(q, tid=None):
+    cfg = q.config()
+    if tid is None:
+        queued = [t for t in q.all() if t["status"] == "queued"]
+        if not queued:
+            return None
+        t = queued[0]
+    else:
+        t = q.load(tid)
+        require(t, "queued")
+    wt = q.worktree_path(t)
+    base = cfg["base_branch"]
+    if not wt.exists():
+        exists = git(["branch", "--list", t["branch"]], q.root)
+        if exists:
+            git(["worktree", "add", str(wt), t["branch"]], q.root)
+        else:
+            git(["worktree", "add", "-b", t["branch"], str(wt), base], q.root)
+    t["status"] = "building"
+    t["attempts"] = str(int(t["attempts"]) + 1)
+    log(t, f"building (attempt {t['attempts']}) in {wt.relative_to(q.root)}")
+    q.save(t)
+    return t
+
+
+def commits_ahead(q, t):
+    base = q.config()["base_branch"]
+    return int(git(["rev-list", "--count", f"{base}..{t['branch']}"], q.root) or 0)
+
+
+def commit_leftovers(q, t, who):
+    wt = q.worktree_path(t)
+    if git(["status", "--porcelain"], wt):
+        git(["add", "-A"], wt)
+        git(["-c", "user.name=signoff", "-c", "user.email=signoff@localhost",
+             "commit", "-m", f"signoff #{t['id']}: {t['title']} (by {who})"], wt)
+        return True
+    return False
+
+
+def submit(q, tid, summary=""):
+    t = q.load(tid)
+    require(t, "building")
+    if git(["status", "--porcelain"], q.worktree_path(t)):
+        raise SignoffError("the worktree has uncommitted changes; commit them first")
+    if commits_ahead(q, t) == 0:
+        raise SignoffError("no commits on the task branch yet")
+    t["status"] = "reviewing"
+    log(t, "submitted for review" + (f": {summary}" if summary else ""))
+    q.save(t)
+    return t
+
+
+def verdict(q, tid, passed, notes=""):
+    t = q.load(tid)
+    require(t, "reviewing")
+    if passed:
+        t["status"] = "ready"
+        log(t, "review PASS, waiting for your approval" + (f": {notes}" if notes else ""))
+    elif int(t["attempts"]) >= MAX_ATTEMPTS:
+        t["status"] = "needs-you"
+        log(t, f"review FAIL after {t['attempts']} attempts, needs you: {notes}")
+    else:
+        t["status"] = "queued"
+        log(t, f"review FAIL, back in the queue: {notes}")
+    q.save(t)
+    return t
+
+
+def block(q, tid, notes):
+    t = q.load(tid)
+    require(t, "building", "reviewing", "queued", "ready")
+    t["status"] = "needs-you"
+    log(t, f"needs you: {notes}")
+    q.save(t)
+    return t
+
+
+def approve(q, tid):
+    t = q.load(tid)
+    require(t, "ready")
+    base = q.config()["base_branch"]
+    current = git(["rev-parse", "--abbrev-ref", "HEAD"], q.root)
+    if current != base:
+        raise SignoffError(f"switch your main checkout to {base} first (it's on {current})")
+    if git(["status", "--porcelain", "--untracked-files=no"], q.root):
+        raise SignoffError("your main checkout has uncommitted changes; commit or stash them first")
+    p = subprocess.run(["git", "merge", "--no-ff", t["branch"], "-m",
+                        f"Merge signoff #{t['id']}: {t['title']}"], cwd=q.root, capture_output=True, text=True)
+    if p.returncode != 0:
+        git(["merge", "--abort"], q.root, check=False)
+        t["status"] = "needs-you"
+        log(t, "approve failed: merge conflict with " + base)
+        q.save(t)
+        raise SignoffError(f"merge conflict; task #{t['id']} moved to needs-you")
+    cleanup(q, t)
+    t["status"] = "approved"
+    log(t, f"approved and merged into {base}")
+    q.save(t)
+    return t
+
+
+def reject(q, tid, notes):
+    t = q.load(tid)
+    require(t, "ready", "needs-you")
+    t["status"] = "queued"
+    t["attempts"] = "0"
+    log(t, f"sent back by you: {notes}")
+    q.save(t)
+    return t
+
+
+def drop(q, tid):
+    t = q.load(tid)
+    if t["status"] == "approved":
+        raise SignoffError("task is already approved")
+    cleanup(q, t, delete_branch=True)
+    t["status"] = "dropped"
+    log(t, "dropped")
+    q.save(t)
+    return t
+
+
+def cleanup(q, t, delete_branch=False):
+    wt = q.worktree_path(t)
+    if wt.exists():
+        git(["worktree", "remove", "--force", str(wt)], q.root, check=False)
+    git(["worktree", "prune"], q.root, check=False)
+    git(["branch", "-D" if delete_branch else "-d", t["branch"]], q.root, check=False)
+
+
+# ---------- agents ----------
+
+def task_brief(t):
+    notes = [h for h in t["history"] if "FAIL" in h or "sent back" in h or "needs you" in h]
+    extra = ("\n\nEarlier attempts were sent back. Fix these points:\n" + "\n".join(f"- {n}" for n in notes[-3:])) if notes else ""
+    return f"Task #{t['id']}: {t['title']}\n\nGoal:\n{t['goal']}\n\nDone when:\n{t['done_when']}{extra}"
+
+
+def build_prompt(q, t):
+    cfg = q.config()
+    test = f"\nRun the tests with `{cfg['test_cmd']}` before you finish." if cfg.get("test_cmd") else ""
+    return f"""You are working UNATTENDED on one task from a queue. Nobody will answer questions.
+
+{task_brief(t)}
+
+Rules:
+- Work only in the current directory. It is a git worktree on branch {t['branch']}.
+- Make the change and leave it UNCOMMITTED: signoff commits it for you. Don't run git commit, push, merge, rebase, or switch branches.
+- Stay in scope: no unrelated changes, no secrets in files.{test}
+- If the task is impossible or too unclear to do well, change nothing and end with a line `BLOCKED: <reason>`.
+- Finish with 2-4 sentences on what you changed."""
+
+
+def review_prompt(q, t, diff):
+    cfg = q.config()
+    test = f"\nYou may run the tests with `{cfg['test_cmd']}`." if cfg.get("test_cmd") else ""
+    return f"""You are reviewing work another AI did UNATTENDED. Be strict; a human approves only what you pass.
+
+{task_brief(t)}
+
+The change (git diff {cfg['base_branch']}...{t['branch']}):
+```diff
+{diff}
+```
+
+Check: does it fully meet "Done when"? Bugs? Unrelated or unsafe changes (secrets, deleted files, disabled tests)?
+You may read files in this directory.{test} Do not edit anything.
+
+Write short notes, then make the LAST line exactly `VERDICT: PASS` or `VERDICT: FAIL`."""
+
+
+CLAUDE_BUILD_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep",
+                      "Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)", "Bash(ls:*)"]
+CLAUDE_REVIEW_TOOLS = ["Read", "Glob", "Grep", "Bash(git diff:*)", "Bash(git log:*)", "Bash(ls:*)"]
+
+
+def agent_command(agent, role, cfg):
+    """Command to run; the prompt is fed on stdin. Env overrides allow any agent."""
+    override = os.environ.get(f"SIGNOFF_{role.upper()}_CMD")
+    if override:
+        return shlex.split(override)
+    test = cfg.get("test_cmd")
+    if agent == "claude":
+        tools = list(CLAUDE_BUILD_TOOLS if role == "builder" else CLAUDE_REVIEW_TOOLS)
+        if test:
+            tools.append(f"Bash({test})")
+        return ["claude", "-p", "--permission-mode", "dontAsk", "--allowedTools", *tools]
+    if agent == "codex":
+        sandbox = "workspace-write" if role == "builder" else "read-only"
+        return ["codex", "exec", "--sandbox", sandbox, "-"]
+    raise SignoffError(f"unknown agent '{agent}' (use claude or codex, or set SIGNOFF_{role.upper()}_CMD)")
+
+
+def run_agent(cmd, prompt, cwd, timeout_min):
+    """Run an agent; return (exit code, its final message). Codex's final message is read
+    from its -o file so the echoed prompt can't be mistaken for its answer."""
+    last_file = None
+    if cmd[:2] == ["codex", "exec"]:
+        fd, last_file = tempfile.mkstemp(prefix="signoff-", suffix=".txt")
+        os.close(fd)
+        cmd = cmd[:-1] + ["-o", last_file, cmd[-1]]
+    try:
+        p = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True,
+                           timeout=timeout_min * 60)
+    except FileNotFoundError:
+        return 127, f"command not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout_min} minutes"
+    finally:
+        final = ""
+        if last_file:
+            final = Path(last_file).read_text() if Path(last_file).exists() else ""
+            Path(last_file).unlink(missing_ok=True)
+    out = final.strip() or (p.stdout or "")
+    if p.returncode and p.stderr:
+        out += "\n" + p.stderr
+    return p.returncode, out
+
+
+def tail(text, n=600):
+    text = " ".join(text.split())
+    return text[-n:]
+
+
+def build(q, t, agent=None):
+    cfg = q.config()
+    agent = agent or cfg["builder"]
+    code, out = run_agent(agent_command(agent, "builder", cfg), build_prompt(q, t),
+                          q.worktree_path(t), cfg.get("timeout_minutes", 45))
+    t = q.load(t["id"])
+    m = re.search(r"^\s*BLOCKED:\s*(?!<reason>)(.+)", out, re.M)
+    if m:
+        return block(q, t["id"], f"{agent} says: {m.group(1).strip()}")
+    if code != 0:
+        commit_leftovers(q, t, agent)
+        return block(q, t["id"], f"{agent} exited with code {code}: {tail(out, 300)}")
+    commit_leftovers(q, t, agent)
+    if commits_ahead(q, t) == 0:
+        return block(q, t["id"], f"{agent} finished but made no changes")
+    test = cfg.get("test_cmd")
+    if test:
+        p = subprocess.run(test, shell=True, cwd=q.worktree_path(t), capture_output=True, text=True,
+                           timeout=cfg.get("timeout_minutes", 45) * 60)
+        if p.returncode != 0:
+            submit(q, t["id"], f"built by {agent}")
+            return verdict(q, t["id"], False, f"tests failed: {tail(p.stdout + p.stderr, 400)}")
+    return submit(q, t["id"], f"built by {agent}: {tail(out, 400)}")
+
+
+def review(q, tid, agent=None):
+    cfg = q.config()
+    t = q.load(tid)
+    require(t, "reviewing")
+    agent = agent or cfg["reviewer"]
+    diff = git(["diff", f"{cfg['base_branch']}...{t['branch']}"], q.root)
+    if len(diff) > DIFF_LIMIT:
+        diff = diff[:DIFF_LIMIT] + "\n... (diff cut off; read the files for the rest)"
+    code, out = run_agent(agent_command(agent, "reviewer", cfg), review_prompt(q, t, diff),
+                          q.worktree_path(t), cfg.get("timeout_minutes", 45))
+    lines = [l.strip() for l in out.strip().splitlines() if l.strip()]
+    last = lines[-1] if lines else ""
+    if code != 0 or not re.fullmatch(r"\**VERDICT:\s*(PASS|FAIL)\**", last, re.I):
+        return block(q, tid, f"reviewer {agent} gave no clear verdict (exit {code}): {tail(out, 300)}")
+    passed = "PASS" in last.upper()
+    notes = tail("\n".join(lines[:-1]), 500)
+    return verdict(q, tid, passed, f"{agent}: {notes}")
+
+
+def run(q, max_tasks=3, dry_run=False):
+    """Work through the queue unattended. Returns the morning report text."""
+    done = []
+    for _ in range(max_tasks):
+        nxt = [t for t in q.all() if t["status"] == "queued"]
+        if not nxt:
+            break
+        if dry_run:
+            done.extend(nxt[:max_tasks])
+            break
+        t = claim(q)
+        t = build(q, t)
+        if t["status"] == "reviewing":
+            t = review(q, t["id"])
+        done.append(t)
+    return report(q, done, dry_run)
+
+
+def report(q, worked, dry_run=False):
+    tasks = q.all()
+    by = {s: [t for t in tasks if t["status"] == s] for s in STATUSES}
+    lines = [f"# signoff report {dt.date.today().isoformat()}", ""]
+    if dry_run:
+        lines.append("Dry run, would work on: " + ", ".join(f"#{t['id']} {t['title']}" for t in worked))
+    else:
+        lines.append(f"Worked on {len(worked)} task(s) this run.")
+    lines.append("")
+    for label, key in [("Ready for your approval", "ready"), ("Needs you", "needs-you"),
+                       ("Still queued", "queued")]:
+        lines.append(f"## {label} ({len(by[key])})")
+        for t in by[key]:
+            last = t["history"][-1].split(" ", 1)[1] if t["history"] else ""
+            lines.append(f"- #{t['id']} {t['title']} — {last[:200]}")
+        lines.append("")
+    text = "\n".join(lines)
+    if not dry_run:
+        (q.dir / "reports").mkdir(exist_ok=True)
+        (q.dir / "reports" / f"{dt.datetime.now():%Y-%m-%d-%H%M}.md").write_text(text)
+    return text
+
+
+def summary_line(q):
+    tasks = q.all()
+    c = {s: sum(1 for t in tasks if t["status"] == s) for s in STATUSES}
+    return c
+
+
+# ---------- CLI ----------
+
+def cmd_hook(_args):
+    """SessionStart hook: say what's waiting. Silent and successful outside a queue."""
+    try:
+        q = Queue.find()
+    except SignoffError:
+        return 0
+    c = summary_line(q)
+    if not any(c[s] for s in ["queued", "building", "reviewing", "ready", "needs-you"]):
+        return 0
+    parts = [f"{c[s]} {s}" for s in ["ready", "needs-you", "queued", "building", "reviewing"] if c[s]]
+    print("signoff queue in this repo: " + ", ".join(parts) + ".")
+    for t in q.all():
+        if t["status"] in ("ready", "needs-you"):
+            print(f"- #{t['id']} {t['title']} [{t['status']}]")
+    print("If the user says 'continue', use the signoff:work skill to take the next queued task. "
+          "Show ready tasks with the signoff:inbox skill. Never approve a task without the user's explicit yes.")
+    return 0
+
+
+def print_task(t, as_json=False, q=None):
+    if as_json:
+        d = dict(t)
+        if q:
+            d["worktree"] = str(q.worktree_path(t))
+        print(json.dumps(d, indent=2))
+    else:
+        print(f"#{t['id']} [{t['status']}] {t['title']}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="signoff", description=__doc__.strip().splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init", help="set up a queue in this git repo")
+    p.add_argument("--base"); p.add_argument("--builder", default="claude", choices=["claude", "codex"])
+    p.add_argument("--reviewer", choices=["claude", "codex"]); p.add_argument("--test", default="")
+
+    p = sub.add_parser("add", help="add a task")
+    p.add_argument("title"); p.add_argument("--done", required=True, help="how the reviewer knows it's done")
+    p.add_argument("--goal", default="")
+
+    p = sub.add_parser("list", help="list tasks"); p.add_argument("--status", choices=STATUSES)
+    p.add_argument("--all", action="store_true", help="include approved and dropped")
+    sub.add_parser("status", help="counts by status")
+    p = sub.add_parser("show", help="show a task"); p.add_argument("id"); p.add_argument("--json", action="store_true")
+    sub.add_parser("inbox", help="tasks waiting for you, with their changes")
+
+    p = sub.add_parser("claim", help="start the next queued task (or a given one)")
+    p.add_argument("id", nargs="?"); p.add_argument("--json", action="store_true")
+    p = sub.add_parser("submit", help="send a built task to review"); p.add_argument("id"); p.add_argument("--summary", default="")
+    p = sub.add_parser("review", help="have the reviewer agent check a task"); p.add_argument("id")
+    p.add_argument("--agent", choices=["claude", "codex"])
+    p = sub.add_parser("verdict", help="record a review result"); p.add_argument("id")
+    p.add_argument("result", choices=["pass", "fail"]); p.add_argument("--notes", default="")
+    p = sub.add_parser("block", help="mark a task as needing you"); p.add_argument("id"); p.add_argument("--notes", required=True)
+    p = sub.add_parser("approve", help="merge a ready task (only on the owner's word)"); p.add_argument("id")
+    p = sub.add_parser("reject", help="send a task back with notes"); p.add_argument("id"); p.add_argument("--notes", required=True)
+    p = sub.add_parser("drop", help="give up on a task"); p.add_argument("id")
+
+    p = sub.add_parser("run", help="work through the queue unattended")
+    p.add_argument("--max", type=int, default=3); p.add_argument("--dry-run", action="store_true")
+    sub.add_parser("hook-session-start", help=argparse.SUPPRESS)
+
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "hook-session-start":
+            return cmd_hook(a)
+        if a.cmd == "init":
+            q = Queue(main_root())
+            cfg = q.init(a.base, a.builder, a.reviewer, a.test)
+            print(f"signoff ready. Base branch {cfg['base_branch']}, builder {cfg['builder']}, reviewer {cfg['reviewer']}.")
+            return 0
+        q = Queue.find()
+        if a.cmd == "add":
+            t = q.add(a.title, a.done, a.goal); print_task(t)
+        elif a.cmd == "list":
+            for t in q.all():
+                if (a.status and t["status"] != a.status) or (not a.all and not a.status and t["status"] in ("approved", "dropped")):
+                    continue
+                print_task(t)
+        elif a.cmd == "status":
+            c = summary_line(q); print(", ".join(f"{s}: {c[s]}" for s in STATUSES if c[s]) or "empty")
+        elif a.cmd == "show":
+            t = q.load(a.id)
+            if a.json:
+                print_task(t, True, q)
+            else:
+                print(render_task(t))
+        elif a.cmd == "inbox":
+            items = [t for t in q.all() if t["status"] in ("ready", "needs-you")]
+            if not items:
+                print("Inbox is empty.")
+            base = q.config()["base_branch"]
+            for t in items:
+                print(f"\n#{t['id']} [{t['status']}] {t['title']}")
+                print(f"  done when: {t['done_when']}")
+                print(f"  last: {t['history'][-1] if t['history'] else ''}")
+                if git(["branch", "--list", t["branch"]], q.root):
+                    stat = git(["diff", "--stat", f"{base}...{t['branch']}"], q.root)
+                    print("\n".join("  " + l.strip() for l in stat.splitlines()))
+        elif a.cmd == "claim":
+            t = claim(q, a.id)
+            if not t:
+                print("Nothing queued."); return 0
+            print_task(t, a.json, q)
+            if not a.json:
+                print(f"Work in: {q.worktree_path(t)}")
+        elif a.cmd == "submit":
+            print_task(submit(q, a.id, a.summary))
+        elif a.cmd == "review":
+            print_task(review(q, a.id, a.agent))
+        elif a.cmd == "verdict":
+            print_task(verdict(q, a.id, a.result == "pass", a.notes))
+        elif a.cmd == "block":
+            print_task(block(q, a.id, a.notes))
+        elif a.cmd == "approve":
+            print_task(approve(q, a.id))
+        elif a.cmd == "reject":
+            print_task(reject(q, a.id, a.notes))
+        elif a.cmd == "drop":
+            print_task(drop(q, a.id))
+        elif a.cmd == "run":
+            print(run(q, a.max, a.dry_run))
+        return 0
+    except SignoffError as e:
+        print(f"signoff: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
