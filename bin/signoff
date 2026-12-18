@@ -281,11 +281,17 @@ def approve(q, tid):
     p = subprocess.run(["git", "merge", "--no-ff", t["branch"], "-m",
                         f"Merge signoff #{t['id']}: {t['title']}"], cwd=q.root, capture_output=True, text=True)
     if p.returncode != 0:
+        # Newer work landed on the base branch and overlaps this task. Agents can redo it
+        # cheaply, so rebuild it on the latest code instead of leaving a conflict for you.
         git(["merge", "--abort"], q.root, check=False)
-        t["status"] = "needs-you"
-        log(t, "approve failed: merge conflict with " + base)
+        cleanup(q, t, delete_branch=True)
+        t["status"] = "queued"
+        t["attempts"] = "0"
+        log(t, f"{base} changed since this was built (overlapping work landed); "
+               "back in the queue to be rebuilt on the latest code and reviewed again")
         q.save(t)
-        raise SignoffError(f"merge conflict; task #{t['id']} moved to needs-you")
+        raise SignoffError(f"task #{t['id']} overlaps newer work on {base}; "
+                           "it's back in the queue to be rebuilt on the latest code")
     cleanup(q, t)
     t["status"] = "approved"
     log(t, f"approved and merged into {base}")
@@ -416,12 +422,27 @@ def tail(text, n=600):
     return text[-n:]
 
 
+def head(text, n=600):
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n].rstrip() + "..."
+
+
+def save_log(q, t, kind, text):
+    """Keep each agent's full output; history lines only hold a short version."""
+    d = q.dir / "logs"
+    d.mkdir(exist_ok=True)
+    path = d / f"{int(t['id']):03d}-attempt{t['attempts']}-{kind}.md"
+    path.write_text(text)
+    return path.relative_to(q.root)
+
+
 def build(q, t, agent=None):
     cfg = q.config()
     agent = agent or cfg["builder"]
     code, out = run_agent(agent_command(agent, "builder", cfg), build_prompt(q, t),
                           q.worktree_path(t), cfg.get("timeout_minutes", 45))
     t = q.load(t["id"])
+    save_log(q, t, f"build-{agent}", out)
     m = re.search(r"^\s*BLOCKED:\s*(?!<reason>)(.+)", out, re.M)
     if m:
         return block(q, t["id"], f"{agent} says: {m.group(1).strip()}")
@@ -456,8 +477,9 @@ def review(q, tid, agent=None):
     if code != 0 or not re.fullmatch(r"\**VERDICT:\s*(PASS|FAIL)\**", last, re.I):
         return block(q, tid, f"reviewer {agent} gave no clear verdict (exit {code}): {tail(out, 300)}")
     passed = "PASS" in last.upper()
-    notes = tail("\n".join(lines[:-1]), 500)
-    return verdict(q, tid, passed, f"{agent}: {notes}")
+    logpath = save_log(q, t, f"review-{agent}", out)
+    notes = head("\n".join(lines[:-1]), 400)
+    return verdict(q, tid, passed, f"{agent}: {notes} (full review: {logpath})")
 
 
 def run(q, max_tasks=3, dry_run=False):

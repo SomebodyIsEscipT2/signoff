@@ -53,11 +53,13 @@ Run it nightly with cron: `0 1 * * * cd /path/to/repo && signoff run --max 3`
 
 ## Safety model
 - The builder gets limited tools: Claude runs with `--permission-mode dontAsk` and an allow-list (read and edit files, read-only git, your test command); Codex runs in its `workspace-write` sandbox. Reviewers are read-only.
-- Agents never commit, push, or merge. signoff commits the builder's work to the task branch, and only `signoff approve` merges into your base branch, refusing if your checkout has uncommitted changes. Merge conflicts go to your inbox, not into your code.
+- Agents never commit, push, or merge. signoff commits the builder's work to the task branch, and only `signoff approve` merges into your base branch, refusing if your checkout has uncommitted changes.
+- If a task overlaps work you approved after it was built, approving it doesn't create a conflict in your code: it goes back in the queue, gets rebuilt on the latest code, and is reviewed again.
+- Every agent's full output is kept in `.signoff/logs/`.
 - A reviewer that doesn't end with a clear `VERDICT: PASS` counts as not passed.
 - Unattended runs use your Claude and Codex plan limits. Start with `--max 1`.
 
 ## Status
-v0.1, early. Tested on macOS with 19 automated tests and real Codex build and review runs. Windows is untested.
+v0.1, early. Tested on macOS with 20 automated tests and real runs in both directions (Claude builds + Codex reviews, and the reverse), including an overlapping-task rebuild. Windows is untested.
 
 MIT licensed. Made by [VPoint Industries](https://vpointindu.com).

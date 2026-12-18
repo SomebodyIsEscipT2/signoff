@@ -176,7 +176,7 @@ class SignoffTest(unittest.TestCase):
         self.assertIn("uncommitted", r.stderr)
         self.assertEqual(self.status(1), "ready")
 
-    def test_merge_conflict_moves_to_needs_you_and_leaves_main_clean(self):
+    def test_merge_conflict_requeues_for_rebuild_and_leaves_main_clean(self):
         self.init_and_add()
         self.so("run", "--max", "1")
         (self.repo / "hello.txt").write_text("different\n")
@@ -184,8 +184,21 @@ class SignoffTest(unittest.TestCase):
         sh(["git", "commit", "-q", "-m", "conflict"], self.repo, self.env)
         r = self.so("approve", "1", check=False)
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(self.status(1), "needs-you")
+        self.assertIn("rebuilt on the latest code", r.stderr)
+        self.assertEqual(self.status(1), "queued")
         self.assertEqual(sh(["git", "status", "--porcelain"], self.repo).stdout, "")
+        self.assertEqual(sh(["git", "branch", "--list", "signoff/*"], self.repo).stdout.strip(), "")
+        # the rebuild starts from the new main, so it no longer conflicts
+        self.so("run", "--max", "1", builder="builder_ok")
+        self.assertEqual(self.status(1), "ready")
+
+    def test_full_agent_output_is_logged(self):
+        self.init_and_add()
+        self.so("run", "--max", "1")
+        logs = sorted(p.name for p in (self.repo / ".signoff/logs").glob("*.md"))
+        self.assertEqual(logs, ["001-attempt1-build-builder_ok.md".replace("builder_ok", "claude"),
+                                "001-attempt1-review-codex.md"])
+        self.assertIn("full review:", self.so("show", "1").stdout)
 
     def test_reject_sends_back_with_notes(self):
         self.init_and_add()
