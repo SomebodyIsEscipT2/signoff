@@ -1,23 +1,27 @@
 # signoff
 
-**Your AI agents keep working while you're away. A second AI checks every result. Nothing lands without your approval.**
+**An AI teammate that keeps working beside you. Tell it what you want and by when. It builds, has a second AI check the work, fixes what fails, asks you only when it has to, and suggests what's next. Nothing reaches your main branch without you.**
 
-signoff is a Claude Code plugin with a small command-line tool. You queue up tasks with a clear "done when". Agents work through them one by one, even overnight. Each finished task is reviewed by a *different* AI (Claude builds, Codex reviews, or the other way round), and only what passes reaches your inbox. In the morning you approve, send back, or drop each one.
+signoff is a Claude Code plugin with a small command-line tool. You queue tasks with a clear "done when" and an optional deadline. An always-on runner works through them, most urgent first. Each finished task is reviewed by a *different* AI (Claude builds, Codex reviews, or the other way round). Work that passes lands in a `signoff/staging` branch. When the queue is empty, it suggests the next tasks. When it needs a decision, it sends you a notification and keeps working on other tasks.
 
 ```
-you queue tasks ──► builder AI works in its own git worktree ──► tests run
-                                                                    │
-        you approve ◄── inbox ◄── PASS ◄── a different AI reviews ◄─┘
-                                  FAIL ──► back in the queue with notes (3 tries)
+you: "X by Friday" ──► queue (most urgent first) ──► builder AI in its own git worktree ──► tests
+                                                                                            │
+   you ship ◄── signoff/staging ◄── PASS ◄── a different AI reviews ◄───────────────────────┘
+                                    FAIL ──► fixes it and tries again (5 tries, then asks you)
+   queue empty ──► suggests next tasks ──► you accept
+   needs a decision ──► 🔔 notification ──► you answer ──► back to work
 ```
 
 ## Why
-Memory plugins help agents remember. signoff makes them **finish work you can trust**:
-- **Keeps going without you typing.** Say "continue", or let it run the whole queue overnight.
-- **Every task is isolated.** Work happens in a separate git worktree on its own branch. Your checkout is never touched while agents work.
+Memory plugins help agents remember. signoff makes them **keep going and finish work you can trust**:
+- **Never waits for "continue".** `signoff daemon` keeps working, picks up again after usage limits, and survives restarts.
+- **Asks only when it must.** A question pauses one task, not the whole queue.
+- **Thinks ahead.** When it runs out of work, it proposes the next tasks from your goals.
+- **Works on several tasks at once.** Each worker builds in its own git worktree on its own branch; if two tasks touch the same code, the second is rebuilt on top of the first.
 - **Cross-vendor review.** The AI that wrote the code never grades it.
-- **You hold the merge button.** Agents can't approve, merge, or push. Approval merges locally, and only on your word.
-- **Plain files.** Tasks are Markdown files in `.signoff/` (git ignores it). Read them, edit them, grep them.
+- **You hold the last step.** Passing work collects in `signoff/staging`; `signoff ship` merges it into your branch, on your word only.
+- **Plain files.** Tasks are Markdown files in `.signoff/` (git ignores it).
 
 ## Install
 In Claude Code:
@@ -32,34 +36,60 @@ In any git repo, inside Claude Code:
 
 | Say or type | What happens |
 |---|---|
-| "queue these for tonight: …" → `/signoff:add` | Turns your request into tasks, each with a checkable *done when* |
-| "continue" → `/signoff:work` | Takes the next task, builds it, sends it to the other AI for review |
-| `/signoff:night` | Works through the queue unattended and writes a report |
-| "what's done?" → `/signoff:inbox` | Shows ready work with a summary; you approve, send back, or drop |
+| "I want X by Friday" → `/signoff:add` | Turns it into tasks with a checkable *done when* and a deadline |
+| "keep going on your own" → `/signoff:start` | Starts the always-on runner in the background |
+| "what's waiting?" → `/signoff:inbox` | Questions to answer, suggestions to accept, finished work to ship |
+| "continue" → `/signoff:work` | Builds the next task right here in the chat |
+| `/signoff:night` | Works a fixed batch and stops |
 
 When a session starts, signoff tells Claude what's waiting, so you never re-explain.
 
 The CLI works without Claude Code too:
 ```bash
 signoff init --test "npm test"
-signoff add "Add dark mode toggle" --done "Settings has a toggle that switches the theme class on <html>; tests pass"
-signoff run --max 3        # unattended: build → test → cross-review
-signoff inbox              # what's waiting for you
-signoff approve 1          # merge it (your call only)
-signoff reject 2 --notes "use the existing Button component"
+signoff add "Add dark mode toggle" --done "Settings has a toggle that switches the theme class on <html>; tests pass" --due friday
+signoff daemon             # keep working forever (Ctrl+C to stop); 2 tasks at once by default
+signoff daemon --workers 3 # or more at once
+signoff autostart on       # macOS: start the runner at login and restart it if it stops
+signoff questions          # what the agents asked you
+signoff answer 3 "Use the existing Button component"
+signoff accept 7 8         # take the agent's suggested tasks
+signoff ship               # merge everything in signoff/staging into your branch (your call only)
+signoff plan "Add Grok support" --due friday   # the agent splits a request into tasks
+signoff panel              # the floating window with a chat bar
 ```
 
-Run it nightly with cron: `0 1 * * * cd /path/to/repo && signoff run --max 3`
+### The app
+`signoff app install` puts **Signoff** in `~/Applications`. Open it from Spotlight or the Dock: it opens the agent panel for your last project (or asks you to pick a folder), sets the project up if needed (finds your test command), and starts the runner. Switch projects from the panel's dropdown. `signoff open [folder]` does the same from a terminal.
+
+### The panel
+`signoff panel` opens a small floating window in the top-right corner (macOS; `--browser` elsewhere). It shows what the runner is doing, lets you answer questions, accept or skip suggestions and ship finished work, and has a chat bar: type what you want and by when, and the agent splits it into tasks. When an agent asks a question, the panel pops up by itself. The panel's data API is described in `panel/API.md`.
+
+Write your bigger goals in `.signoff/goals.md`. The runner reads it when it suggests next work.
+Prefer approving tasks one by one? `signoff init --no-auto-land`, then `signoff approve <id>`.
 
 ## Safety model
-- The builder gets limited tools: Claude runs with `--permission-mode dontAsk` and an allow-list (read and edit files, read-only git, your test command); Codex runs in its `workspace-write` sandbox. Reviewers are read-only.
-- Agents never commit, push, or merge. signoff commits the builder's work to the task branch, and only `signoff approve` merges into your base branch, refusing if your checkout has uncommitted changes.
-- If a task overlaps work you approved after it was built, approving it doesn't create a conflict in your code: it goes back in the queue, gets rebuilt on the latest code, and is reviewed again.
-- Every agent's full output is kept in `.signoff/logs/`.
+- The builder gets limited tools: Claude runs with `--permission-mode dontAsk` and an allow-list (read and edit files, read-only git, your test command); Codex runs in its `workspace-write` sandbox. Reviewers and the suggester are read-only.
+- **Your test command runs outside those sandboxes.** signoff runs it itself, with your normal user permissions, on code an agent just wrote. Only queue work in repos where you'd be comfortable running an agent's changes, or run signoff in a container or VM.
+- Agents never commit, push, or merge. signoff commits the builder's work to the task branch and merges passing work into `signoff/staging` only. Your base branch changes only when you run `signoff ship` (or `approve`), which refuses if your checkout has uncommitted changes. Nothing is ever pushed.
+- If a task overlaps work that landed first, it's rebuilt on the latest staging and reviewed again instead of leaving a conflict.
+- Suggested tasks never run until you accept them.
+- Every agent's full output is kept in `.signoff/logs/`; the runner's own log is `.signoff/runner.log` when autostarted.
 - A reviewer that doesn't end with a clear `VERDICT: PASS` counts as not passed.
-- Unattended runs use your Claude and Codex plan limits. Start with `--max 1`.
+- Unattended runs use your Claude and Codex plan limits. When a limit hits, the runner waits (5 minutes, doubling up to an hour) and picks up again.
+- The runner only works while your computer is awake.
+
+## Good to know
+- Python projects installed in editable mode (`pip install -e .`) import your main checkout, not the task's worktree, so tests would check the wrong code. With pytest, set `pythonpath = ["src"]` in your config.
+- Agents also read your global `CLAUDE.md` / `AGENTS.md`, so instructions there apply to unattended runs too.
+
+## Run the tests
+```bash
+python3 -m unittest discover -s tests
+```
+No dependencies and no AI accounts needed: the tests use fake agents.
 
 ## Status
-v0.1, early. Tested on macOS with 20 automated tests and real runs in both directions (Claude builds + Codex reviews, and the reverse), including an overlapping-task rebuild. Windows is untested.
+v0.5, early. Tested on macOS with 56 automated tests (fake agents) plus real runs in both directions (Claude builds + Codex reviews, and the reverse). Notifications use macOS Notification Center (top right); Linux uses `notify-send`. Windows is untested.
 
 MIT licensed. Made by [VPoint Industries](https://vpointindu.com).

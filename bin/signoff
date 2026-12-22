@@ -5,24 +5,89 @@ Every task is built in its own git worktree, checked by a different AI, and
 waits in your inbox until you approve it. Nothing merges without you.
 """
 import argparse
+import concurrent.futures as cf
+import contextlib
 import datetime as dt
+import functools
 import json
 import os
 import re
 import shlex
 import subprocess
 import sys
+import secrets
 import tempfile
+import threading
+import time
 from pathlib import Path
 
-STATUSES = ["queued", "building", "reviewing", "ready", "needs-you", "approved", "dropped"]
-FIELDS = ["id", "title", "status", "attempts", "branch", "created", "updated"]
-MAX_ATTEMPTS = 3
+STATUSES = ["suggested", "queued", "building", "reviewing", "ready", "landed", "question",
+            "needs-you", "approved", "shipped", "dropped"]
+FIELDS = ["id", "title", "status", "attempts", "branch", "due", "priority", "created", "updated"]
+PRIORITIES = {"high": 0, "normal": 1, "low": 2}
+MAX_ATTEMPTS = 5
 DIFF_LIMIT = 60000
+STAGING_BRANCH = "signoff/staging"
+LIMIT_PATTERNS = re.compile(r"usage limit|rate.?limit|limit reached|quota|too many requests|\b429\b|"
+                            r"out of credits|try again (later|in)", re.I)
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+class UsageLimit(Exception):
+    """An agent hit its plan's usage limit; the runner should wait and retry."""
 
 
 class SignoffError(Exception):
     pass
+
+
+# ---------- one-at-a-time changes to the queue ----------
+# Several workers (threads) and your own commands (other processes) can touch the queue at
+# once. Every change of a task's state happens under one file lock, so two workers never
+# claim the same task and staging merges never overlap. Long agent runs happen outside it.
+
+try:
+    import fcntl
+except ImportError:  # Windows: only protects threads in one process
+    fcntl = None
+_lock_local = threading.local()
+_thread_lock = threading.RLock()
+
+
+@contextlib.contextmanager
+def queue_lock(q):
+    if getattr(_lock_local, "depth", 0):
+        _lock_local.depth += 1
+        try:
+            yield
+        finally:
+            _lock_local.depth -= 1
+        return
+    q.dir.mkdir(parents=True, exist_ok=True)
+    f = open(q.dir / "queue.lock", "a")
+    if fcntl:
+        fcntl.flock(f, fcntl.LOCK_EX)
+    else:
+        _thread_lock.acquire()
+    _lock_local.depth = 1
+    try:
+        yield
+    finally:
+        _lock_local.depth = 0
+        if fcntl:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        else:
+            _thread_lock.release()
+        f.close()
+
+
+def locked(fn):
+    """Run fn under the queue lock. The first argument must be the Queue."""
+    @functools.wraps(fn)
+    def wrapper(q, *a, **kw):
+        with queue_lock(q):
+            return fn(q, *a, **kw)
+    return wrapper
 
 
 # ---------- git helpers ----------
@@ -55,6 +120,53 @@ def slugify(text):
     return s[:40].strip("-") or "task"
 
 
+def parse_due(text, today=None):
+    """Turn 'friday', 'tomorrow', '+3d', '2026-12-24' into an ISO date. Empty stays empty."""
+    text = (text or "").strip().lower()
+    if not text:
+        return ""
+    today = today or dt.date.today()
+    if text == "today":
+        return today.isoformat()
+    if text == "tomorrow":
+        return (today + dt.timedelta(days=1)).isoformat()
+    m = re.fullmatch(r"\+?(\d+)\s*(d|day|days|w|week|weeks)", text)
+    if m:
+        n = int(m.group(1)) * (7 if m.group(2).startswith("w") else 1)
+        return (today + dt.timedelta(days=n)).isoformat()
+    for i, name in enumerate(WEEKDAYS):
+        if text in (name, name[:3]):
+            ahead = (i - today.weekday()) % 7 or 7
+            return (today + dt.timedelta(days=ahead)).isoformat()
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise SignoffError(f"can't read the deadline '{text}'. Use a date like 2026-12-24, "
+                           "a weekday, 'tomorrow', or '+3d'")
+
+
+def sort_key(t):
+    """Most urgent first: earliest deadline, then priority, then oldest."""
+    return (t.get("due") or "9999-12-31", PRIORITIES.get(t.get("priority") or "normal", 1), int(t["id"]))
+
+
+def notify(title, message):
+    """Show a desktop notification. Never fails; set SIGNOFF_NOTIFY=0 to silence."""
+    if os.environ.get("SIGNOFF_NOTIFY", "1") == "0":
+        return
+    message = " ".join(str(message).split())[:220]
+    try:
+        if sys.platform == "darwin":
+            esc = lambda s: s.replace("\\", "\\\\").replace('"', '\\"')
+            subprocess.run(["osascript", "-e", f'display notification "{esc(message)}" '
+                            f'with title "{esc(title)}" sound name "Glass"'],
+                           capture_output=True, timeout=10)
+        elif sys.platform.startswith("linux"):
+            subprocess.run(["notify-send", title, message], capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 # ---------- storage ----------
 
 class Queue:
@@ -79,7 +191,7 @@ class Queue:
     def save_config(self, cfg):
         self.config_path.write_text(json.dumps(cfg, indent=2) + "\n")
 
-    def init(self, base=None, builder="claude", reviewer=None, test_cmd=""):
+    def init(self, base=None, builder="claude", reviewer=None, test_cmd="", auto_land=True):
         self.tasks_dir.mkdir(parents=True, exist_ok=True)
         self.wt_dir.mkdir(parents=True, exist_ok=True)
         exclude = self.root / ".git" / "info" / "exclude"
@@ -91,8 +203,8 @@ class Queue:
         if self.config_path.exists():
             return self.config()
         if not base:
-            base = git(["rev-parse", "--abbrev-ref", "HEAD"], self.root)
-            if base == "HEAD":
+            base = git(["symbolic-ref", "--short", "-q", "HEAD"], self.root, check=False)
+            if not base:
                 raise SignoffError("you're not on a branch; pass --base")
         cfg = {
             "base_branch": base,
@@ -100,9 +212,21 @@ class Queue:
             "reviewer": reviewer or ("codex" if builder == "claude" else "claude"),
             "test_cmd": test_cmd,
             "timeout_minutes": 45,
+            "auto_land": auto_land,
+            "max_attempts": MAX_ATTEMPTS,
+            "suggest_when_idle": True,
+            "workers": 2,
         }
         self.save_config(cfg)
         return cfg
+
+    def lane(self):
+        """The branch tasks build on and land in: staging when auto-land is on, else the base."""
+        cfg = self.config()
+        return STAGING_BRANCH if cfg.get("auto_land") else cfg["base_branch"]
+
+    def max_attempts(self):
+        return int(self.config().get("max_attempts", 3))
 
     # tasks
     def path_for(self, tid):
@@ -132,27 +256,35 @@ class Queue:
         ids = [int(t["id"]) for t in self.all()]
         return (max(ids) + 1) if ids else 1
 
-    def add(self, title, done_when, goal=""):
+    @locked
+    def add(self, title, done_when, goal="", due="", priority="normal", status="queued"):
         if not title.strip():
             raise SignoffError("a task needs a title")
         if not done_when.strip():
             raise SignoffError("a task needs a 'done when' so the reviewer can check it")
+        if priority not in PRIORITIES:
+            raise SignoffError(f"priority must be one of {', '.join(PRIORITIES)}")
         tid = self.next_id()
         t = {
-            "id": str(tid), "title": title.strip(), "status": "queued", "attempts": "0",
-            "branch": f"signoff/{tid:03d}-{slugify(title)}", "created": now(), "updated": "",
+            "id": str(tid), "title": title.strip(), "status": status, "attempts": "0",
+            "branch": f"signoff/{tid:03d}-{slugify(title)}", "due": parse_due(due),
+            "priority": priority, "created": now(), "updated": "",
             "goal": goal.strip() or title.strip(), "done_when": done_when.strip(), "history": [],
+            "conversation": [],
         }
-        log(t, "added")
+        log(t, "suggested by the agent" if status == "suggested" else "added")
         self.save(t)
         return t
+
+    def queued(self):
+        return sorted((t for t in self.all() if t["status"] == "queued"), key=sort_key)
 
     def worktree_path(self, task):
         return self.wt_dir / f"{int(task['id']):03d}"
 
 
 def parse_task(text):
-    t = {"history": [], "goal": "", "done_when": ""}
+    t = {"history": [], "goal": "", "done_when": "", "conversation": []}
     m = re.match(r"---\n(.*?)\n---\n(.*)", text, re.S)
     if not m:
         raise SignoffError("task file is damaged (no header)")
@@ -170,13 +302,18 @@ def parse_task(text):
             t["done_when"] = body.strip()
         elif head == "history":
             t["history"] = [l[2:] for l in body.strip().splitlines() if l.startswith("- ")]
+        elif head == "conversation":
+            t["conversation"] = [l[2:] for l in body.strip().splitlines() if l.startswith("- ")]
     return t
 
 
 def render_task(t):
     head = "\n".join(f"{k}: {t.get(k, '')}" for k in FIELDS)
     hist = "\n".join(f"- {h}" for h in t["history"])
-    return f"---\n{head}\n---\n## Goal\n{t['goal']}\n\n## Done when\n{t['done_when']}\n\n## History\n{hist}\n"
+    conv = "\n".join(f"- {c}" for c in t.get("conversation", []))
+    conv = f"\n## Conversation\n{conv}\n" if conv else ""
+    return (f"---\n{head}\n---\n## Goal\n{t['goal']}\n\n## Done when\n{t['done_when']}\n"
+            f"{conv}\n## History\n{hist}\n")
 
 
 def log(task, msg):
@@ -191,10 +328,11 @@ def require(task, *statuses):
 
 # ---------- task lifecycle ----------
 
+@locked
 def claim(q, tid=None):
     cfg = q.config()
     if tid is None:
-        queued = [t for t in q.all() if t["status"] == "queued"]
+        queued = q.queued()
         if not queued:
             return None
         t = queued[0]
@@ -202,7 +340,10 @@ def claim(q, tid=None):
         t = q.load(tid)
         require(t, "queued")
     wt = q.worktree_path(t)
-    base = cfg["base_branch"]
+    if not ensure_lane(q):
+        raise SignoffError(f"{STAGING_BRANCH} can't take the latest {cfg['base_branch']} "
+                           "(they conflict); fix that first")
+    base = q.lane()
     if not wt.exists():
         exists = git(["branch", "--list", t["branch"]], q.root)
         if exists:
@@ -217,7 +358,7 @@ def claim(q, tid=None):
 
 
 def commits_ahead(q, t):
-    base = q.config()["base_branch"]
+    base = q.lane()
     return int(git(["rev-list", "--count", f"{base}..{t['branch']}"], q.root) or 0)
 
 
@@ -231,6 +372,7 @@ def commit_leftovers(q, t, who):
     return False
 
 
+@locked
 def submit(q, tid, summary=""):
     t = q.load(tid)
     require(t, "building")
@@ -244,15 +386,21 @@ def submit(q, tid, summary=""):
     return t
 
 
+@locked
 def verdict(q, tid, passed, notes=""):
     t = q.load(tid)
     require(t, "reviewing")
     if passed:
+        log(t, "review PASS" + (f": {notes}" if notes else ""))
+        if q.config().get("auto_land"):
+            q.save(t)
+            return land(q, t["id"])
         t["status"] = "ready"
-        log(t, "review PASS, waiting for your approval" + (f": {notes}" if notes else ""))
-    elif int(t["attempts"]) >= MAX_ATTEMPTS:
-        t["status"] = "needs-you"
-        log(t, f"review FAIL after {t['attempts']} attempts, needs you: {notes}")
+        log(t, "waiting for your approval")
+    elif int(t["attempts"]) >= q.max_attempts():
+        q.save(t)
+        return ask(q, t["id"], f"I tried {t['attempts']} times and it still doesn't pass. Last problem: "
+                   f"{head(notes, 300)} How should I handle it? (Or say 'drop' to give up.)")
     else:
         t["status"] = "queued"
         log(t, f"review FAIL, back in the queue: {notes}")
@@ -260,15 +408,139 @@ def verdict(q, tid, passed, notes=""):
     return t
 
 
+@locked
 def block(q, tid, notes):
     t = q.load(tid)
     require(t, "building", "reviewing", "queued", "ready")
     t["status"] = "needs-you"
     log(t, f"needs you: {notes}")
     q.save(t)
+    notify(f"signoff: #{t['id']} needs you", notes)
     return t
 
 
+@locked
+def ask(q, tid, question):
+    """Pause one task on a question for the owner. Other tasks keep going."""
+    t = q.load(tid)
+    require(t, "building", "reviewing", "queued", "ready", "needs-you")
+    t["status"] = "question"
+    t.setdefault("conversation", []).append(f"Q: {' '.join(question.split())}")
+    log(t, f"asked you: {question}")
+    q.save(t)
+    notify(f"signoff #{t['id']} has a question", question)
+    popup(q)
+    return t
+
+
+@locked
+def answer(q, tid, text):
+    t = q.load(tid)
+    require(t, "question", "needs-you")
+    t.setdefault("conversation", []).append(f"A: {' '.join(text.split())}")
+    t["status"] = "queued"
+    t["attempts"] = "0"
+    log(t, f"you answered: {text}")
+    q.save(t)
+    return t
+
+
+@locked
+def accept(q, tid):
+    t = q.load(tid)
+    require(t, "suggested")
+    t["status"] = "queued"
+    log(t, "accepted by you")
+    q.save(t)
+    return t
+
+
+def staging_worktree(q):
+    return q.wt_dir / "staging"
+
+
+@locked
+def ensure_lane(q):
+    """With auto-land, make sure the staging branch and its worktree exist and include the
+    latest base. Returns False if the base can't be merged in cleanly."""
+    cfg = q.config()
+    if not cfg.get("auto_land"):
+        return True
+    base = cfg["base_branch"]
+    if not git(["rev-parse", "--verify", "-q", base], q.root, check=False):
+        raise SignoffError(f"{base} has no commits yet; make a first commit so agents have something to build on")
+    if not git(["branch", "--list", STAGING_BRANCH], q.root):
+        git(["branch", STAGING_BRANCH, base], q.root)
+    wt = staging_worktree(q)
+    if not wt.exists():
+        git(["worktree", "prune"], q.root, check=False)
+        git(["worktree", "add", str(wt), STAGING_BRANCH], q.root)
+    behind = int(git(["rev-list", "--count", f"{STAGING_BRANCH}..{base}"], q.root) or 0)
+    if behind:
+        p = subprocess.run(["git", "-c", "user.name=signoff", "-c", "user.email=signoff@localhost",
+                            "merge", "--no-ff", base, "-m", f"signoff: bring in latest {base}"],
+                           cwd=wt, capture_output=True, text=True)
+        if p.returncode != 0:
+            git(["merge", "--abort"], wt, check=False)
+            return False
+    return True
+
+
+@locked
+def land(q, tid):
+    """Merge a reviewed task into the staging branch. Your main branch is never touched."""
+    t = q.load(tid)
+    require(t, "reviewing", "ready")
+    wt = staging_worktree(q)
+    ensure_lane(q)
+    p = subprocess.run(["git", "-c", "user.name=signoff", "-c", "user.email=signoff@localhost",
+                        "merge", "--no-ff", t["branch"], "-m", f"signoff #{t['id']}: {t['title']}"],
+                       cwd=wt, capture_output=True, text=True)
+    if p.returncode != 0:
+        git(["merge", "--abort"], wt, check=False)
+        cleanup(q, t, delete_branch=True)
+        t["status"] = "queued"
+        t["attempts"] = "0"
+        log(t, f"overlaps work that landed first; rebuilding on the latest {STAGING_BRANCH}")
+        q.save(t)
+        return t
+    cleanup(q, t, delete_branch=True)
+    t["status"] = "landed"
+    log(t, f"landed in {STAGING_BRANCH}")
+    q.save(t)
+    return t
+
+
+@locked
+def ship(q):
+    """Owner only: merge everything that landed in staging into the base branch."""
+    cfg = q.config()
+    base = cfg["base_branch"]
+    if not git(["branch", "--list", STAGING_BRANCH], q.root):
+        raise SignoffError("nothing has landed yet")
+    if int(git(["rev-list", "--count", f"{base}..{STAGING_BRANCH}"], q.root) or 0) == 0:
+        raise SignoffError(f"nothing new in {STAGING_BRANCH}")
+    current = git(["rev-parse", "--abbrev-ref", "HEAD"], q.root)
+    if current != base:
+        raise SignoffError(f"switch your main checkout to {base} first (it's on {current})")
+    if git(["status", "--porcelain", "--untracked-files=no"], q.root):
+        raise SignoffError("your main checkout has uncommitted changes; commit or stash them first")
+    p = subprocess.run(["git", "merge", "--no-ff", STAGING_BRANCH, "-m",
+                        f"Ship signoff work from {STAGING_BRANCH}"], cwd=q.root, capture_output=True, text=True)
+    if p.returncode != 0:
+        git(["merge", "--abort"], q.root, check=False)
+        raise SignoffError(f"{STAGING_BRANCH} conflicts with {base}; nothing changed")
+    shipped = []
+    for t in q.all():
+        if t["status"] == "landed":
+            t["status"] = "shipped"
+            log(t, f"shipped into {base}")
+            q.save(t)
+            shipped.append(t)
+    return shipped
+
+
+@locked
 def approve(q, tid):
     t = q.load(tid)
     require(t, "ready")
@@ -299,6 +571,7 @@ def approve(q, tid):
     return t
 
 
+@locked
 def reject(q, tid, notes):
     t = q.load(tid)
     require(t, "ready", "needs-you")
@@ -309,6 +582,7 @@ def reject(q, tid, notes):
     return t
 
 
+@locked
 def drop(q, tid):
     t = q.load(tid)
     if t["status"] == "approved":
@@ -333,13 +607,17 @@ def cleanup(q, t, delete_branch=False):
 def task_brief(t):
     notes = [h for h in t["history"] if "FAIL" in h or "sent back" in h or "needs you" in h]
     extra = ("\n\nEarlier attempts were sent back. Fix these points:\n" + "\n".join(f"- {n}" for n in notes[-3:])) if notes else ""
-    return f"Task #{t['id']}: {t['title']}\n\nGoal:\n{t['goal']}\n\nDone when:\n{t['done_when']}{extra}"
+    conv = t.get("conversation") or []
+    if conv:
+        extra += "\n\nYou asked the owner, and they answered (follow their answers):\n" + "\n".join(f"- {c}" for c in conv[-6:])
+    due = f"\n\nDeadline: {t['due']}" if t.get("due") else ""
+    return f"Task #{t['id']}: {t['title']}\n\nGoal:\n{t['goal']}\n\nDone when:\n{t['done_when']}{due}{extra}"
 
 
 def build_prompt(q, t):
     cfg = q.config()
     test = f"\nRun the tests with `{cfg['test_cmd']}` before you finish." if cfg.get("test_cmd") else ""
-    return f"""You are working UNATTENDED on one task from a queue. Nobody will answer questions.
+    return f"""You are working UNATTENDED on one task from a queue. The owner is not watching.
 
 {task_brief(t)}
 
@@ -347,18 +625,30 @@ Rules:
 - Work only in the current directory. It is a git worktree on branch {t['branch']}.
 - Make the change and leave it UNCOMMITTED: signoff commits it for you. Don't run git commit, push, merge, rebase, or switch branches.
 - Stay in scope: no unrelated changes, no secrets in files.{test}
-- If the task is impossible or too unclear to do well, change nothing and end with a line `BLOCKED: <reason>`.
+- Make sensible choices yourself and mention them in your summary. Only if you truly need a decision
+  only the owner can make, change nothing and end with a line `QUESTION: <one short, clear question>`.
+- If the task is impossible, change nothing and end with a line `BLOCKED: <reason>`.
 - Finish with 2-4 sentences on what you changed."""
 
 
-def review_prompt(q, t, diff):
+def review_prompt(q, t, diff, test_output=None):
     cfg = q.config()
-    test = f"\nYou may run the tests with `{cfg['test_cmd']}`." if cfg.get("test_cmd") else ""
+    test = ""
+    if test_output is not None:
+        test = f"""
+
+signoff already ran `{cfg['test_cmd']}` on this exact change, outside your sandbox: PASSED. Output tail:
+```
+{test_output}
+```
+Trust that result. Your sandbox may be read-only, so never fail a task because you can't run the tests yourself.
+Still fail it if the tests are missing, disabled, or don't cover "Done when".
+"""
     return f"""You are reviewing work another AI did UNATTENDED. Be strict; a human approves only what you pass.
 
 {task_brief(t)}
 
-The change (git diff {cfg['base_branch']}...{t['branch']}):
+The change (git diff {q.lane()}...{t['branch']}):
 ```diff
 {diff}
 ```
@@ -382,7 +672,7 @@ def agent_command(agent, role, cfg):
     test = cfg.get("test_cmd")
     if agent == "claude":
         tools = list(CLAUDE_BUILD_TOOLS if role == "builder" else CLAUDE_REVIEW_TOOLS)
-        if test:
+        if test and role != "suggester":
             tools.append(f"Bash({test})")
         return ["claude", "-p", "--permission-mode", "dontAsk", "--allowedTools", *tools]
     if agent == "codex":
@@ -443,6 +733,21 @@ def build(q, t, agent=None):
                           q.worktree_path(t), cfg.get("timeout_minutes", 45))
     t = q.load(t["id"])
     save_log(q, t, f"build-{agent}", out)
+    if code != 0 and LIMIT_PATTERNS.search(out):
+        wt = q.worktree_path(t)
+        git(["reset", "--hard"], wt, check=False)
+        git(["clean", "-fd"], wt, check=False)
+        t["status"] = "queued"
+        t["attempts"] = str(max(0, int(t["attempts"]) - 1))
+        log(t, f"{agent} hit a usage limit; will retry when it resets")
+        q.save(t)
+        raise UsageLimit(tail(out, 200))
+    m = re.search(r"^\s*QUESTION:\s*(?!<one)(.+)", out, re.M)
+    if m:
+        wt = q.worktree_path(t)
+        git(["reset", "--hard"], wt, check=False)
+        git(["clean", "-fd"], wt, check=False)
+        return ask(q, t["id"], m.group(1).strip())
     m = re.search(r"^\s*BLOCKED:\s*(?!<reason>)(.+)", out, re.M)
     if m:
         return block(q, t["id"], f"{agent} says: {m.group(1).strip()}")
@@ -452,26 +757,41 @@ def build(q, t, agent=None):
     commit_leftovers(q, t, agent)
     if commits_ahead(q, t) == 0:
         return block(q, t["id"], f"{agent} finished but made no changes")
-    test = cfg.get("test_cmd")
-    if test:
-        p = subprocess.run(test, shell=True, cwd=q.worktree_path(t), capture_output=True, text=True,
-                           timeout=cfg.get("timeout_minutes", 45) * 60)
-        if p.returncode != 0:
-            submit(q, t["id"], f"built by {agent}")
-            return verdict(q, t["id"], False, f"tests failed: {tail(p.stdout + p.stderr, 400)}")
     return submit(q, t["id"], f"built by {agent}: {tail(out, 400)}")
 
 
+def run_tests(q, t):
+    """Run the project's tests in the task's worktree. Returns (passed, output)."""
+    cfg = q.config()
+    minutes = cfg.get("timeout_minutes", 45)
+    try:
+        p = subprocess.run(cfg["test_cmd"], shell=True, cwd=q.worktree_path(t), capture_output=True,
+                           text=True, timeout=minutes * 60)
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {minutes} minutes"
+    return p.returncode == 0, p.stdout + p.stderr
+
+
 def review(q, tid, agent=None):
+    """Run the tests, then have the reviewer agent judge the change. Tests run here rather than
+    in the reviewer's read-only sandbox, where suites that write temp files can't pass."""
     cfg = q.config()
     t = q.load(tid)
     require(t, "reviewing")
+    test_output = None
+    if cfg.get("test_cmd"):
+        ok, output = run_tests(q, t)
+        if not ok:
+            return verdict(q, tid, False, f"tests failed: {tail(output, 400)}")
+        test_output = output.strip()[-1500:]
     agent = agent or cfg["reviewer"]
-    diff = git(["diff", f"{cfg['base_branch']}...{t['branch']}"], q.root)
+    diff = git(["diff", f"{q.lane()}...{t['branch']}"], q.root)
     if len(diff) > DIFF_LIMIT:
         diff = diff[:DIFF_LIMIT] + "\n... (diff cut off; read the files for the rest)"
-    code, out = run_agent(agent_command(agent, "reviewer", cfg), review_prompt(q, t, diff),
+    code, out = run_agent(agent_command(agent, "reviewer", cfg), review_prompt(q, t, diff, test_output),
                           q.worktree_path(t), cfg.get("timeout_minutes", 45))
+    if code != 0 and LIMIT_PATTERNS.search(out):
+        raise UsageLimit(tail(out, 200))
     lines = [l.strip() for l in out.strip().splitlines() if l.strip()]
     last = lines[-1] if lines else ""
     if code != 0 or not re.fullmatch(r"\**VERDICT:\s*(PASS|FAIL)\**", last, re.I):
@@ -486,18 +806,288 @@ def run(q, max_tasks=3, dry_run=False):
     """Work through the queue unattended. Returns the morning report text."""
     done = []
     for _ in range(max_tasks):
-        nxt = [t for t in q.all() if t["status"] == "queued"]
+        nxt = q.queued()
         if not nxt:
             break
         if dry_run:
             done.extend(nxt[:max_tasks])
             break
-        t = claim(q)
-        t = build(q, t)
-        if t["status"] == "reviewing":
-            t = review(q, t["id"])
-        done.append(t)
+        try:
+            t = work_one(q)
+        except UsageLimit:
+            break
+        if t:
+            done.append(t)
     return report(q, done, dry_run)
+
+
+def work_one(q):
+    """Do the most useful next step: finish a review left half-done, else build the most
+    urgent queued task. Returns the task worked on, or None if there was nothing to do."""
+    pending = [t for t in q.all() if t["status"] == "reviewing"]
+    if pending:
+        return review(q, pending[0]["id"])
+    if not q.queued():
+        return None
+    t = claim(q)
+    t = build(q, t)
+    if t["status"] == "reviewing":
+        t = review(q, t["id"])
+    return t
+
+
+# ---------- suggestions ----------
+
+def suggest_prompt(q):
+    goals_file = q.dir / "goals.md"
+    goals = goals_file.read_text().strip() if goals_file.exists() else "(no goals written yet)"
+    recent = [t for t in q.all() if t["status"] != "suggested"][-15:]
+    lines = "\n".join(f"- #{t['id']} [{t['status']}] {t['title']}" for t in recent) or "- (none yet)"
+    return f"""You are helping plan the next work on this project. The queue is empty.
+
+The owner's goals:
+{goals}
+
+Recent tasks:
+{lines}
+
+Read the code (do not edit anything). Propose up to 3 next tasks that most move the goals forward:
+small (about an hour each), concrete, and not already done or listed above. Skip anything needing
+decisions only the owner can make (pricing, naming, publishing, spending money).
+
+Output ONLY lines in this exact form, one per task:
+TASK: <short title> | <done when: concrete and checkable> | <high, normal or low>"""
+
+
+def suggest(q, limit=3):
+    """Ask the builder agent (read-only) for next tasks. They wait for the owner's OK."""
+    cfg = q.config()
+    agent = cfg["builder"]
+    cwd = staging_worktree(q) if cfg.get("auto_land") and staging_worktree(q).exists() else q.root
+    code, out = run_agent(agent_command(agent, "suggester", cfg), suggest_prompt(q), cwd,
+                          cfg.get("timeout_minutes", 45))
+    if code != 0 and LIMIT_PATTERNS.search(out):
+        raise UsageLimit(tail(out, 200))
+    made = []
+    existing = {t["title"].lower() for t in q.all()}
+    for m in re.finditer(r"^\s*TASK:\s*(.+?)\s*\|\s*(.+?)\s*(?:\|\s*(high|normal|low))?\s*$", out, re.M | re.I):
+        title, done = m.group(1).strip(), m.group(2).strip()
+        if title.lower() in existing or len(made) >= limit:
+            continue
+        made.append(q.add(title, done, priority=(m.group(3) or "normal").lower(), status="suggested"))
+    if made:
+        notify("signoff has ideas for what's next",
+               "; ".join(f"#{t['id']} {t['title']}" for t in made) + ". Accept with: signoff accept <id>")
+    return made
+
+
+# ---------- the always-on runner ----------
+
+def read_state(q):
+    path = q.dir / "state.json"
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(q, state):
+    (q.dir / "state.json").write_text(json.dumps(state, indent=2) + "\n")
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+@locked
+def pick(q, busy):
+    """Under the lock: the next thing a free worker should do, or None.
+    A review left half-done comes first, then the most urgent queued task."""
+    for t in q.all():
+        if t["status"] == "reviewing" and t["id"] not in busy:
+            return t
+    return claim(q)
+
+
+def run_task(q, t):
+    """One worker's job: finish whatever stage the task is at."""
+    if t["status"] == "reviewing":
+        return review(q, t["id"])
+    t = build(q, t)
+    if t["status"] == "reviewing":
+        t = review(q, t["id"])
+    return t
+
+
+def idle_wait(q, seconds):
+    """Sleep while idle, but wake within ~2 s when new work shows up (chat bar, answers, accepts)."""
+    end = time.time() + seconds
+    while time.time() < end:
+        time.sleep(min(2, max(0, end - time.time())))
+        if any(t["status"] in ("queued", "reviewing") for t in q.all()):
+            return
+
+
+def daemon(q, interval=60, max_cycles=None, workers=None, say=lambda m: print(m, flush=True)):
+    """Keep working with a pool of workers: build, review, land, fix, ask, suggest.
+    Waits out usage limits. max_cycles (for tests) counts finished tasks plus idle checks."""
+    workers = max(1, int(workers or q.config().get("workers", 2)))
+    lock = q.dir / "daemon.pid"
+    with queue_lock(q):
+        if lock.exists():
+            try:
+                other = int(lock.read_text().strip())
+            except ValueError:
+                other = 0
+            if other and other != os.getpid() and pid_alive(other):
+                raise SignoffError(f"the runner is already going (pid {other})")
+        lock.write_text(str(os.getpid()))
+        for t in q.all():  # a crash or reboot can leave a build half-done: redo it
+            if t["status"] == "building":
+                t["status"] = "queued"
+                t["attempts"] = str(max(0, int(t["attempts"]) - 1))
+                log(t, "runner restarted; rebuilding")
+                q.save(t)
+    backoff = 0
+    paused_until = 0.0
+    cycles = 0
+    running = {}  # task id -> future
+    pool = cf.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="signoff-worker")
+    say(f"signoff runner started (pid {os.getpid()}, {workers} worker{'s' if workers > 1 else ''}). Ctrl+C to stop.")
+
+    def set_paused(until_ts):
+        state = read_state(q)
+        if until_ts:
+            state["paused_until"] = dt.datetime.fromtimestamp(until_ts).astimezone().isoformat(timespec="seconds")
+        else:
+            state.pop("paused_until", None)
+        write_state(q, state)
+
+    try:
+        while max_cycles is None or cycles < max_cycles:
+            # 1. collect finished work
+            for tid, fut in list(running.items()):
+                if not fut.done():
+                    continue
+                del running[tid]
+                cycles += 1
+                try:
+                    t = fut.result()
+                    backoff = 0
+                    say(f"#{t['id']} {t['title']}: {t['status']}")
+                except UsageLimit as e:
+                    backoff = min(max(backoff * 2, 300), 3600)
+                    paused_until = time.time() + backoff
+                    set_paused(paused_until)
+                    say(f"usage limit hit; no new work for {backoff // 60} min ({e})")
+                    if backoff == 300:
+                        notify("signoff is paused", "Usage limit reached. It will pick up again on its own.")
+                except SignoffError as e:
+                    say(f"#{tid} problem: {e}")
+                    notify("signoff runner hit a problem", str(e))
+                except Exception as e:  # never let one task kill the runner
+                    say(f"#{tid} unexpected error: {e!r}")
+                    with contextlib.suppress(Exception):
+                        block(q, tid, f"unexpected error in the runner: {e!r}")
+
+            # 2. a usage-limit pause stops new work (running work finishes)
+            if paused_until and time.time() < paused_until and max_cycles is None:
+                time.sleep(min(30, paused_until - time.time()))
+                continue
+            if paused_until:
+                paused_until = 0.0
+                set_paused(0)
+
+            # 3. once a day, a short summary
+            state = read_state(q)
+            today = dt.date.today().isoformat()
+            if state.get("report_day") != today and any(t["status"] != "suggested" for t in q.all()):
+                state["report_day"] = today
+                write_state(q, state)
+                c = summary_line(q)
+                report(q, [])
+                notify("signoff daily summary", ", ".join(f"{c[k]} {k}" for k in
+                       ("landed", "queued", "question", "needs-you") if c[k]) or "all quiet")
+
+            # 4. fill free workers
+            try:
+                while len(running) < workers:
+                    t = pick(q, set(running))
+                    if not t:
+                        break
+                    say(f"#{t['id']} {t['title']}: {'reviewing' if t['status'] == 'reviewing' else 'building'}")
+                    running[t["id"]] = pool.submit(run_task, q, t)
+            except SignoffError as e:
+                say(f"problem: {e}")
+                notify("signoff runner hit a problem", str(e))
+
+            # 5. nothing to do at all: suggest next work (not too often)
+            if not running:
+                cycles += 1
+                cfg = q.config()
+                waiting = [x for x in q.all() if x["status"] == "suggested"]
+                last = state.get("last_suggest", 0)
+                every = float(cfg.get("suggest_every_hours", 4)) * 3600
+                if cfg.get("suggest_when_idle", True) and not waiting and time.time() - last >= every:
+                    state = read_state(q)
+                    state["last_suggest"] = time.time()
+                    write_state(q, state)
+                    try:
+                        made = suggest(q)
+                        say(f"queue empty; suggested {len(made)} task(s)")
+                    except UsageLimit as e:
+                        say(f"usage limit hit while suggesting ({e})")
+                    continue
+                if max_cycles is None or cycles < max_cycles:
+                    idle_wait(q, interval)
+                continue
+
+            # 6. wait for a worker to finish (or check for new work now and then)
+            full = len(running) >= workers
+            cf.wait(list(running.values()), timeout=None if full else max(interval, 1),
+                    return_when=cf.FIRST_COMPLETED)
+    except KeyboardInterrupt:
+        say("stopping; letting running tasks finish...")
+    finally:
+        cf.wait(list(running.values()))
+        for tid, fut in running.items():
+            with contextlib.suppress(Exception):
+                t = fut.result()
+                say(f"#{t['id']} {t['title']}: {t['status']}")
+        pool.shutdown(wait=True)
+        if lock.exists() and lock.read_text().strip() == str(os.getpid()):
+            lock.unlink()
+        say("stopped.")
+    return 0
+
+
+LAUNCHD_LABEL = "com.vpoint.signoff"
+
+
+def launchd_plist(q):
+    label = f"{LAUNCHD_LABEL}.{slugify(q.root.name)}"
+    exe = Path(__file__).resolve()
+    logf = q.dir / "runner.log"
+    path_env = os.environ.get("PATH", "/usr/bin:/bin")
+    return label, f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key><array>
+    <string>{sys.executable}</string><string>{exe}</string><string>daemon</string>
+  </array>
+  <key>WorkingDirectory</key><string>{q.root}</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path_env}</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{logf}</string>
+  <key>StandardErrorPath</key><string>{logf}</string>
+</dict></plist>
+"""
 
 
 def report(q, worked, dry_run=False):
@@ -509,12 +1099,20 @@ def report(q, worked, dry_run=False):
     else:
         lines.append(f"Worked on {len(worked)} task(s) this run.")
     lines.append("")
-    for label, key in [("Ready for your approval", "ready"), ("Needs you", "needs-you"),
-                       ("Still queued", "queued")]:
+    today = dt.date.today().isoformat()
+    for label, key in [("Questions for you", "question"), ("Needs you", "needs-you"),
+                       ("Landed in staging (ship with: signoff ship)", "landed"),
+                       ("Ready for your approval", "ready"), ("Still queued", "queued"),
+                       ("Suggested next (accept with: signoff accept <id>)", "suggested")]:
+        if not by[key] and key in ("ready", "suggested", "landed"):
+            continue
         lines.append(f"## {label} ({len(by[key])})")
-        for t in by[key]:
+        for t in (sorted(by[key], key=sort_key) if key == "queued" else by[key]):
             last = t["history"][-1].split(" ", 1)[1] if t["history"] else ""
-            lines.append(f"- #{t['id']} {t['title']} — {last[:200]}")
+            due = ""
+            if t.get("due"):
+                due = f" (due {t['due']}{', OVERDUE' if t['due'] < today else ''})"
+            lines.append(f"- #{t['id']} {t['title']}{due} — {last[:200]}")
         lines.append("")
     text = "\n".join(lines)
     if not dry_run:
@@ -529,6 +1127,390 @@ def summary_line(q):
     return c
 
 
+# ---------- planning requests from the chat bar ----------
+
+def plan_prompt(q, text, due):
+    goals_file = q.dir / "goals.md"
+    goals = goals_file.read_text().strip() if goals_file.exists() else "(none written)"
+    when = f"\nThe owner wants it done by {due}." if due else ""
+    return f"""The owner of this project just asked for this:
+
+"{text}"{when}
+
+Project goals:
+{goals}
+
+Read the code (do not edit anything) and split the request into the fewest tasks that each fit
+about an hour of work and can be reviewed on their own. If it is already small, make one task.
+
+Output ONLY lines in this exact form, one per task, in the order they should be built:
+TASK: <short title> | <done when: concrete and checkable> | <high, normal or low>"""
+
+
+def plan(q, text, due=""):
+    """Turn a plain request into queued tasks. Falls back to one task if the agent can't help."""
+    text = " ".join(text.split())
+    if not text:
+        raise SignoffError("tell it what you want first")
+    due = parse_due(due)
+    cfg = q.config()
+    cwd = staging_worktree(q) if cfg.get("auto_land") and staging_worktree(q).exists() else q.root
+    code, out = run_agent(agent_command(cfg["builder"], "suggester", cfg), plan_prompt(q, text, due),
+                          cwd, cfg.get("timeout_minutes", 45))
+    made = []
+    for m in re.finditer(r"^\s*TASK:\s*(.+?)\s*\|\s*(.+?)\s*(?:\|\s*(high|normal|low))?\s*$", out, re.M | re.I):
+        made.append(q.add(m.group(1).strip(), m.group(2).strip(), goal=text, due=due,
+                          priority=(m.group(3) or "normal").lower()))
+        if len(made) >= 8:
+            break
+    if not made:
+        made.append(q.add(text[:80], f"This request is fully done: {text}", goal=text, due=due))
+    return made
+
+
+# ---------- the popup panel ----------
+
+PANEL_DIR = Path(__file__).resolve().parent.parent / "panel"
+
+
+def panel_info(q):
+    try:
+        info = json.loads((q.dir / "panel.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return info if pid_alive(int(info.get("pid", 0))) else None
+
+
+def runner_pid(q):
+    try:
+        pid = int((q.dir / "daemon.pid").read_text().strip())
+    except (OSError, ValueError):
+        return 0
+    return pid if pid_alive(pid) else 0
+
+
+def popup(q):
+    """Open the panel if it isn't open. Never fails."""
+    if os.environ.get("SIGNOFF_POPUP", "1") == "0" or not q.config().get("popup", True):
+        return
+    if panel_info(q):
+        return
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "panel"], cwd=q.root,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
+
+
+def start_runner(q):
+    if runner_pid(q):
+        return False
+    logf = (q.dir / "runner.log").open("a")
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "daemon"], cwd=q.root,
+                     stdin=subprocess.DEVNULL, stdout=logf, stderr=logf, start_new_session=True)
+    return True
+
+
+def panel_state(q, planning=()):
+    tasks = q.all()
+    state = read_state(q)
+    def brief(t):
+        last = t["history"][-1].split(" ", 1)[1] if t["history"] else ""
+        return {"id": t["id"], "title": t["title"], "status": t["status"], "due": t.get("due", ""),
+                "priority": t.get("priority", "normal"), "done_when": t["done_when"], "last": last,
+                "question": (t["conversation"][-1][3:] if t.get("conversation") and
+                             t["conversation"][-1].startswith("Q:") else "")}
+    actives = [t for t in tasks if t["status"] in ("building", "reviewing")]
+    active = actives[0] if actives else None
+    # Group tasks by the request they came from ("goal"), most relevant first.
+    groups = {}
+    for t in tasks:
+        if t["status"] in ("suggested", "dropped"):
+            continue
+        groups.setdefault(t["goal"] or t["title"], []).append(t)
+    goals = []
+    for goal, ts in groups.items():
+        if all(t["status"] in ("shipped", "approved") for t in ts):
+            continue  # finished and in main: no longer interesting
+        ts.sort(key=lambda t: int(t["id"]))
+        dues = sorted(t["due"] for t in ts if t.get("due"))
+        done = sum(t["status"] in ("landed", "ready", "shipped", "approved") for t in ts)
+        rank = (0 if any(t["status"] in ("building", "reviewing") for t in ts) else
+                1 if any(t["status"] in ("question", "needs-you") for t in ts) else
+                2 if any(t["status"] == "queued" for t in ts) else 3)
+        goals.append({"goal": goal, "title": ts[0]["title"] if len(ts) == 1 else goal,
+                      "due": dues[0] if dues else "", "done": done, "total": len(ts),
+                      "tasks": [brief(t) for t in ts], "_rank": rank, "_last": max(t["updated"] for t in ts)})
+    goals.sort(key=lambda g: g["_last"], reverse=True)        # newest first...
+    goals.sort(key=lambda g: (g["_rank"], (g["due"] or "9999") if g["_rank"] < 3 else ""))  # ...within urgency
+    for g in goals:
+        g.pop("_rank"); g.pop("_last")
+    return {
+        "project": q.root.name,
+        "goals": goals,
+        "runner": {"on": bool(runner_pid(q)), "paused_until": state.get("paused_until", ""),
+                   "active": brief(active) if active else None,
+                   "active_all": [brief(t) for t in actives],
+                   "workers": int(q.config().get("workers", 2))},
+        "planning": list(planning),
+        "questions": [brief(t) for t in tasks if t["status"] in ("question", "needs-you")],
+        "suggested": [brief(t) for t in tasks if t["status"] == "suggested"],
+        "queued": [brief(t) for t in q.queued()],
+        "landed": [brief(t) for t in tasks if t["status"] in ("landed", "ready")],
+        "auto_land": bool(q.config().get("auto_land")),
+        "today": dt.date.today().isoformat(),
+    }
+
+
+def make_server(q, port=0, token=None):
+    """A tiny local API for the panel. Only answers 127.0.0.1 requests that carry the token."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    token = token or secrets.token_urlsafe(24)
+    planning = []
+    lock = threading.Lock()
+
+    def plan_bg(text, due):
+        try:
+            plan(q, text, due)
+        except Exception as e:  # keep the panel alive whatever the agent does
+            notify("signoff couldn't plan that", str(e))
+        finally:
+            with lock:
+                planning.remove(text)
+        start_runner(q)
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def allowed(self):
+            host = (self.headers.get("Host") or "").split(":")[0]
+            return host in ("127.0.0.1", "localhost") and secrets.compare_digest(
+                self.headers.get("X-Signoff-Token", ""), token)
+
+        def do_GET(self):
+            if self.path.split("?")[0] in ("/", "/index.html"):
+                return self.send(200, (PANEL_DIR / "index.html").read_bytes(), "text/html; charset=utf-8")
+            if self.path == "/api/state":
+                if not self.allowed():
+                    return self.send(403, {"error": "forbidden"})
+                return self.send(200, panel_state(q, planning))
+            self.send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if not self.allowed():
+                return self.send(403, {"error": "forbidden"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n) or b"{}")
+                path = self.path
+                if path == "/api/answer":
+                    t = q.load(body["id"])
+                    if (body.get("text") or "").strip().lower() == "drop":
+                        drop(q, body["id"])
+                    else:
+                        answer(q, body["id"], body["text"])
+                    start_runner(q)
+                elif path == "/api/accept":
+                    accept(q, body["id"]); start_runner(q)
+                elif path == "/api/drop":
+                    drop(q, body["id"])
+                elif path == "/api/ship":
+                    shipped = ship(q)
+                    return self.send(200, {"ok": True, "message": f"Shipped {len(shipped)} task(s)."})
+                elif path == "/api/plan":
+                    text = " ".join((body.get("text") or "").split())
+                    if not text:
+                        raise SignoffError("tell it what you want first")
+                    parse_due(body.get("due", ""))  # fail fast on a bad deadline
+                    with lock:
+                        planning.append(text)
+                    threading.Thread(target=plan_bg, args=(text, body.get("due", "")), daemon=True).start()
+                elif path == "/api/start":
+                    start_runner(q)
+                elif path == "/api/switch":
+                    folder = Path(body["path"]) if body.get("path") else choose_folder()
+                    if not folder:
+                        return self.send(200, {"ok": False, "message": "No folder picked."})
+                    open_project(folder)          # fails cleanly if it's not a git repo
+                    spawn_open(folder)
+                    return self.send(200, {"ok": True, "close": True})
+                else:
+                    return self.send(404, {"error": "not found"})
+                return self.send(200, {"ok": True})
+            except (SignoffError, KeyError, ValueError) as e:
+                return self.send(400, {"error": str(e)})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    return srv, token
+
+
+def detect_test_cmd(root):
+    """Best guess at the project's test command, or "" if there's no obvious one."""
+    root = Path(root)
+    pkg = root / "package.json"
+    if pkg.exists():
+        try:
+            test = json.loads(pkg.read_text()).get("scripts", {}).get("test", "")
+        except ValueError:
+            test = ""
+        if test and "no test specified" not in test:
+            runner = "pnpm" if (root / "pnpm-lock.yaml").exists() else "yarn" if (root / "yarn.lock").exists() else "npm"
+            return f"{runner} test"
+    if (root / "Cargo.toml").exists():
+        return "cargo test"
+    if (root / "go.mod").exists():
+        return "go test ./..."
+    if (root / "Package.swift").exists():
+        return "swift test"
+    mk = root / "Makefile"
+    if mk.exists() and re.search(r"^test:", mk.read_text(errors="ignore"), re.M):
+        return "make test"
+    if (root / "pytest.ini").exists() or (root / "conftest.py").exists() or \
+            "pytest" in ((root / "pyproject.toml").read_text(errors="ignore") if (root / "pyproject.toml").exists() else ""):
+        return "python3 -m pytest -q"
+    if (root / "tests").is_dir() or list(root.glob("test_*.py")):
+        return "python3 -m unittest -q"
+    return ""
+
+
+def home_dir():
+    d = Path(os.environ.get("SIGNOFF_HOME") or (Path.home() / ".signoff"))
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def remember_project(root):
+    with contextlib.suppress(OSError):
+        (home_dir() / "last_project").write_text(str(root))
+
+
+def last_project():
+    try:
+        p = Path((home_dir() / "last_project").read_text().strip())
+    except OSError:
+        return None
+    return p if (p / ".git").exists() else None
+
+
+def choose_folder(prompt="Choose a project folder for the agent"):
+    """Ask with the standard macOS folder picker. Returns a Path or None."""
+    if sys.platform != "darwin":
+        return None
+    p = subprocess.run(["osascript", "-e", f'POSIX path of (choose folder with prompt "{prompt}")'],
+                       capture_output=True, text=True)
+    path = p.stdout.strip()
+    return Path(path) if p.returncode == 0 and path else None
+
+
+def open_project(path):
+    """Get a ready queue for a folder: must be a git repo; sets up signoff if needed."""
+    path = Path(path).expanduser().resolve()
+    try:
+        root = main_root(path)
+    except SignoffError:
+        raise SignoffError(f"{path} isn't a git repository. Run `git init` there first, or pick another folder")
+    q = Queue(root)
+    if not q.config_path.exists():
+        q.init(test_cmd=detect_test_cmd(root))
+    return q
+
+
+def spawn_open(path):
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "open", str(path)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+APP_PATH = Path.home() / "Applications" / "Signoff.app"
+
+
+def install_app(dest=None):
+    """A small Signoff.app launcher (Spotlight, Dock) that opens the panel for your last project."""
+    app = Path(dest) if dest else APP_PATH
+    macos = app / "Contents" / "MacOS"
+    macos.mkdir(parents=True, exist_ok=True)
+    path_env = os.environ.get("PATH", "/usr/bin:/bin")
+    script = macos / "Signoff"
+    script.write_text(f"""#!/bin/sh
+# Opens the signoff agent panel. Made by `signoff app install`.
+export PATH={shlex.quote(path_env)}
+exec {shlex.quote(sys.executable)} {shlex.quote(str(Path(__file__).resolve()))} open >> "$HOME/.signoff/app.log" 2>&1
+""")
+    script.chmod(0o755)
+    (app / "Contents" / "Info.plist").write_text("""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Signoff</string>
+  <key>CFBundleDisplayName</key><string>Signoff</string>
+  <key>CFBundleIdentifier</key><string>com.vpoint.signoff.launcher</string>
+  <key>CFBundleExecutable</key><string>Signoff</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.5</string>
+  <key>LSUIElement</key><true/>
+</dict></plist>
+""")
+    home_dir()
+    return app
+
+
+def native_panel_binary():
+    """Build the small native window once (macOS) and return its path, or None."""
+    if sys.platform != "darwin":
+        return None
+    src = PANEL_DIR / "SignoffPanel.swift"
+    out = Path.home() / "Library" / "Caches" / "signoff" / "SignoffPanel"
+    if out.exists() and out.stat().st_mtime >= src.stat().st_mtime:
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    p = subprocess.run(["swiftc", "-O", "-o", str(out), str(src)], capture_output=True, text=True)
+    return out if p.returncode == 0 else None
+
+
+def run_panel(q, browser=False, port=0):
+    existing = panel_info(q)
+    if existing:
+        print(f"The panel is already open (pid {existing['pid']}).")
+        return 0
+    remember_project(q.root)
+    if q.config().get("start_runner_with_panel", True) and os.environ.get("SIGNOFF_NO_RUNNER") != "1":
+        start_runner(q)
+    srv, token = make_server(q, port)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/#t={token}"
+    (q.dir / "panel.json").write_text(json.dumps({"pid": os.getpid(), "port": srv.server_address[1]}))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        binary = None if browser else native_panel_binary()
+        if binary:
+            subprocess.run([str(binary), url, f"Agent · {q.root.name}"])
+        else:
+            import webbrowser
+            webbrowser.open(url)
+            print(f"Panel open at {url}  (Ctrl+C to close)")
+            while True:
+                time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.shutdown()
+        try:
+            if json.loads((q.dir / "panel.json").read_text()).get("pid") == os.getpid():
+                (q.dir / "panel.json").unlink()
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
 # ---------- CLI ----------
 
 def cmd_hook(_args):
@@ -538,15 +1520,18 @@ def cmd_hook(_args):
     except SignoffError:
         return 0
     c = summary_line(q)
-    if not any(c[s] for s in ["queued", "building", "reviewing", "ready", "needs-you"]):
+    keys = ["question", "needs-you", "landed", "ready", "suggested", "queued", "building", "reviewing"]
+    if not any(c[s] for s in keys):
         return 0
-    parts = [f"{c[s]} {s}" for s in ["ready", "needs-you", "queued", "building", "reviewing"] if c[s]]
+    parts = [f"{c[s]} {s}" for s in keys if c[s]]
     print("signoff queue in this repo: " + ", ".join(parts) + ".")
     for t in q.all():
-        if t["status"] in ("ready", "needs-you"):
+        if t["status"] in ("question", "needs-you", "ready", "suggested"):
             print(f"- #{t['id']} {t['title']} [{t['status']}]")
-    print("If the user says 'continue', use the signoff:work skill to take the next queued task. "
-          "Show ready tasks with the signoff:inbox skill. Never approve a task without the user's explicit yes.")
+            if t["status"] == "question" and t.get("conversation"):
+                print(f"  {t['conversation'][-1]}")
+    print("Use the signoff:inbox skill to go through questions, suggestions and finished work with the user. "
+          "Never answer a question, accept a suggestion, approve or ship without the user's explicit words.")
     return 0
 
 
@@ -567,10 +1552,15 @@ def main(argv=None):
     p = sub.add_parser("init", help="set up a queue in this git repo")
     p.add_argument("--base"); p.add_argument("--builder", default="claude", choices=["claude", "codex"])
     p.add_argument("--reviewer", choices=["claude", "codex"]); p.add_argument("--test", default="")
+    p.add_argument("--no-auto-land", action="store_true", help="every task waits for approve instead of landing in staging")
+    p.add_argument("--max-attempts", type=int, default=MAX_ATTEMPTS)
+    p.add_argument("--workers", type=int, default=2, help="how many tasks the runner works on at once")
 
     p = sub.add_parser("add", help="add a task")
     p.add_argument("title"); p.add_argument("--done", required=True, help="how the reviewer knows it's done")
     p.add_argument("--goal", default="")
+    p.add_argument("--due", default="", help="deadline: 2026-12-24, friday, tomorrow, +3d")
+    p.add_argument("--priority", default="normal", choices=list(PRIORITIES))
 
     p = sub.add_parser("list", help="list tasks"); p.add_argument("--status", choices=STATUSES)
     p.add_argument("--all", action="store_true", help="include approved and dropped")
@@ -590,6 +1580,29 @@ def main(argv=None):
     p = sub.add_parser("reject", help="send a task back with notes"); p.add_argument("id"); p.add_argument("--notes", required=True)
     p = sub.add_parser("drop", help="give up on a task"); p.add_argument("id")
 
+    p = sub.add_parser("ask", help="pause a task on a question for the owner"); p.add_argument("id"); p.add_argument("question")
+    p = sub.add_parser("answer", help="answer a task's question; it goes back to work"); p.add_argument("id"); p.add_argument("text")
+    sub.add_parser("questions", help="open questions for you")
+    p = sub.add_parser("accept", help="accept suggested tasks into the queue"); p.add_argument("ids", nargs="+")
+    sub.add_parser("ship", help="merge everything landed in staging into your base branch (owner only)")
+    sub.add_parser("suggest", help="have the agent suggest next tasks now")
+    p = sub.add_parser("daemon", help="keep working forever: build, review, land, ask, suggest")
+    p.add_argument("--interval", type=float, default=60, help="seconds to wait when idle")
+    p.add_argument("--cycles", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--workers", type=int, help="how many tasks at once (default from config, 2)")
+    p = sub.add_parser("plan", help="turn a plain request into tasks (the agent splits it)")
+    p.add_argument("text"); p.add_argument("--due", default="")
+    p = sub.add_parser("open", help="open the agent panel for a project (sets it up if needed)")
+    p.add_argument("path", nargs="?", help="project folder (default: the last one, or ask)")
+    p.add_argument("--browser", action="store_true")
+    p = sub.add_parser("panel", help="open the popup panel: questions, suggestions, progress and a chat bar")
+    p.add_argument("--browser", action="store_true", help="use your browser instead of the native window")
+    p.add_argument("--port", type=int, default=0)
+    p = sub.add_parser("app", help="install or remove the Signoff app launcher (macOS)")
+    p.add_argument("action", choices=["install", "remove"])
+    p = sub.add_parser("autostart", help="start the runner at login (macOS)")
+    p.add_argument("action", choices=["show", "on", "off"])
+
     p = sub.add_parser("run", help="work through the queue unattended")
     p.add_argument("--max", type=int, default=3); p.add_argument("--dry-run", action="store_true")
     sub.add_parser("hook-session-start", help=argparse.SUPPRESS)
@@ -598,14 +1611,38 @@ def main(argv=None):
     try:
         if a.cmd == "hook-session-start":
             return cmd_hook(a)
+        if a.cmd == "open":
+            target = Path(a.path) if a.path else last_project()
+            if not target:
+                target = choose_folder()
+                if not target:
+                    return 0
+            q = open_project(target)
+            return run_panel(q, a.browser)
+        if a.cmd == "app":
+            if a.action == "install":
+                app = install_app()
+                print(f"Installed {app}. Open it from Spotlight (type 'Signoff') or drag it to your Dock.")
+            else:
+                import shutil
+                if APP_PATH.exists():
+                    shutil.rmtree(APP_PATH)
+                print("Removed the Signoff app.")
+            return 0
         if a.cmd == "init":
             q = Queue(main_root())
-            cfg = q.init(a.base, a.builder, a.reviewer, a.test)
-            print(f"signoff ready. Base branch {cfg['base_branch']}, builder {cfg['builder']}, reviewer {cfg['reviewer']}.")
+            cfg = q.init(a.base, a.builder, a.reviewer, a.test or detect_test_cmd(q.root), not a.no_auto_land)
+            if not cfg.get("max_attempts") or a.max_attempts != MAX_ATTEMPTS:
+                cfg["max_attempts"] = a.max_attempts
+            if "workers" not in cfg or a.workers != 2:
+                cfg["workers"] = max(1, a.workers)
+            q.save_config(cfg)
+            lane = f", finished work lands in {STAGING_BRANCH}" if cfg.get("auto_land") else ""
+            print(f"signoff ready. Base branch {cfg['base_branch']}, builder {cfg['builder']}, reviewer {cfg['reviewer']}{lane}.")
             return 0
         q = Queue.find()
         if a.cmd == "add":
-            t = q.add(a.title, a.done, a.goal); print_task(t)
+            t = q.add(a.title, a.done, a.goal, a.due, a.priority); print_task(t)
         elif a.cmd == "list":
             for t in q.all():
                 if (a.status and t["status"] != a.status) or (not a.all and not a.status and t["status"] in ("approved", "dropped")):
@@ -620,12 +1657,15 @@ def main(argv=None):
             else:
                 print(render_task(t))
         elif a.cmd == "inbox":
-            items = [t for t in q.all() if t["status"] in ("ready", "needs-you")]
+            order = ["question", "needs-you", "ready", "suggested", "landed"]
+            items = sorted((t for t in q.all() if t["status"] in order), key=lambda t: order.index(t["status"]))
             if not items:
                 print("Inbox is empty.")
-            base = q.config()["base_branch"]
+            base = q.lane()
             for t in items:
-                print(f"\n#{t['id']} [{t['status']}] {t['title']}")
+                print(f"\n#{t['id']} [{t['status']}] {t['title']}" + (f" (due {t['due']})" if t.get("due") else ""))
+                if t["status"] == "question" and t.get("conversation"):
+                    print(f"  {t['conversation'][-1]}")
                 print(f"  done when: {t['done_when']}")
                 print(f"  last: {t['history'][-1] if t['history'] else ''}")
                 if git(["branch", "--list", t["branch"]], q.root):
@@ -652,6 +1692,54 @@ def main(argv=None):
             print_task(reject(q, a.id, a.notes))
         elif a.cmd == "drop":
             print_task(drop(q, a.id))
+        elif a.cmd == "ask":
+            print_task(ask(q, a.id, a.question))
+        elif a.cmd == "answer":
+            print_task(answer(q, a.id, a.text))
+        elif a.cmd == "questions":
+            qs = [t for t in q.all() if t["status"] in ("question", "needs-you")]
+            if not qs:
+                print("No open questions.")
+            for t in qs:
+                last = t["conversation"][-1] if t.get("conversation") else (t["history"][-1] if t["history"] else "")
+                print(f"#{t['id']} {t['title']}\n  {last}")
+        elif a.cmd == "accept":
+            for i in a.ids:
+                print_task(accept(q, i))
+        elif a.cmd == "ship":
+            shipped = ship(q)
+            print(f"Shipped {len(shipped)} task(s) into {q.config()['base_branch']}.")
+            for t in shipped:
+                print_task(t)
+        elif a.cmd == "suggest":
+            made = suggest(q)
+            if not made:
+                print("No suggestions this time.")
+            for t in made:
+                print_task(t)
+        elif a.cmd == "plan":
+            for t in plan(q, a.text, a.due):
+                print_task(t)
+        elif a.cmd == "panel":
+            return run_panel(q, a.browser, a.port)
+        elif a.cmd == "daemon":
+            return daemon(q, a.interval, a.cycles, a.workers)
+        elif a.cmd == "autostart":
+            label, plist = launchd_plist(q)
+            path = Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
+            if a.action == "show":
+                print(f"# would be written to {path}\n{plist}")
+            elif a.action == "on":
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(plist)
+                subprocess.run(["launchctl", "unload", str(path)], capture_output=True)
+                subprocess.run(["launchctl", "load", str(path)], check=True)
+                print(f"The runner now starts at login and keeps going. Log: {q.dir / 'runner.log'}")
+            else:
+                if path.exists():
+                    subprocess.run(["launchctl", "unload", str(path)], capture_output=True)
+                    path.unlink()
+                print("Autostart is off.")
         elif a.cmd == "run":
             print(run(q, a.max, a.dry_run))
         return 0

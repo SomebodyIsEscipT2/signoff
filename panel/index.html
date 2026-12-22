@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent</title>
+<style>
+  :root {
+    --glass: rgba(30, 28, 29, 0.78);
+    --raise: rgba(255, 255, 255, 0.045);
+    --raise-2: rgba(255, 255, 255, 0.07);
+    --line: rgba(255, 255, 255, 0.08);
+    --ink: #f3f1ef;
+    --ink-2: #b9b4af;
+    --ink-3: #6f6a66;
+    --accent: #f3874a;
+    --accent-2: #ff9f62;
+    --accent-soft: rgba(243, 135, 74, 0.16);
+    --track: rgba(255, 255, 255, 0.10);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: transparent; }
+  body {
+    color: var(--ink);
+    font: 14px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased; -webkit-user-select: none; user-select: none;
+  }
+  body.web { background: radial-gradient(1200px 600px at 80% 0%, #3a2418, #0e0e12 60%); min-height: 100vh; padding: 24px; }
+  body.web .win { max-width: 400px; margin: 0 auto; }
+  button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+
+  .win {
+    position: relative; border-radius: 18px; overflow: hidden;
+    background: var(--glass);
+    box-shadow: inset 0 0 0 1px var(--line), inset 0 -1px 0 rgba(243,135,74,.55),
+                inset 0 -18px 30px -18px rgba(243,135,74,.35);
+  }
+  .win::after {  /* the warm glow along the edge */
+    content: ""; position: absolute; inset: 0; border-radius: 18px; pointer-events: none;
+    background: linear-gradient(180deg, transparent 55%, rgba(243,135,74,.10));
+    box-shadow: inset 0 0 0 1px rgba(243,135,74,.22);
+  }
+
+  /* header */
+  header { height: 52px; display: flex; align-items: center; gap: 10px; padding: 0 14px 0 16px; border-bottom: 1px solid var(--line); }
+  .lights { display: flex; gap: 8px; margin-right: 6px; }
+  .lights button { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.25); }
+  .lights .r { background: #ff5f57; } .lights .y { background: #febc2e; } .lights .g { background: #28c840; }
+  .logo { width: 24px; height: 24px; flex: none; }
+  .sep { width: 1px; height: 20px; background: var(--line); }
+  .name { font-size: 17px; font-weight: 600; letter-spacing: -.01em; flex: 1; }
+  .tools { display: flex; gap: 4px; }
+  .tools button { width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center; color: var(--ink-2); }
+  .tools button:hover { background: var(--raise-2); color: var(--ink); }
+  .tools button.on { color: var(--accent); }
+  .tools svg { width: 15px; height: 15px; }
+
+  /* status */
+  .status { display: flex; gap: 16px; padding: 14px 16px 12px; align-items: center; }
+  .hero { width: 76px; height: 76px; border-radius: 14px; flex: none; display: grid; place-items: center;
+          background: linear-gradient(160deg, rgba(255,255,255,.07), rgba(255,255,255,.02)); box-shadow: inset 0 0 0 1px var(--line); }
+  .hero svg { width: 50px; height: 50px; }
+  .hero.idle svg { opacity: .55; filter: grayscale(.6); }
+  .stxt { flex: 1; min-width: 0; }
+  .srow { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .stitle { font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
+  .pct { color: var(--accent); font-weight: 600; font-size: 18px; font-variant-numeric: tabular-nums; }
+  .pill { color: var(--accent); background: var(--accent-soft); font-weight: 600; font-size: 12px; padding: 4px 10px; border-radius: 99px; }
+  .ssub { color: var(--ink-2); font-size: 13.5px; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 8px; border-radius: 99px; background: var(--track); margin-top: 12px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--accent-2));
+           box-shadow: 0 0 12px rgba(243,135,74,.55); transition: width .6s ease; }
+
+  /* project card */
+  .body { padding: 0 14px; }
+  .body.collapsed { display: none; }
+  .proj { position: relative; display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--raise); box-shadow: inset 0 0 0 1px var(--line); }
+  .proj .ic { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; background: var(--raise-2); color: var(--accent); flex: none; }
+  .proj .ic svg { width: 20px; height: 20px; }
+  .proj .pt { flex: 1; min-width: 0; }
+  .proj .t { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .proj .d { color: var(--ink-3); font-size: 12.5px; margin-top: 1px; }
+  .proj .d.late { color: var(--accent); }
+  .proj .chev { width: 28px; height: 28px; display: grid; place-items: center; color: var(--ink-2); border-radius: 7px; }
+  .proj .chev:hover { background: var(--raise-2); }
+  .proj .chev svg { width: 16px; height: 16px; transition: transform .2s; }
+  .proj.open .chev svg { transform: rotate(180deg); }
+  .menu { display: none; margin-top: 6px; border-radius: 12px; background: rgba(40,37,38,.96); box-shadow: inset 0 0 0 1px var(--line); padding: 4px; }
+  .menu.open { display: block; }
+  .menu button { display: flex; width: 100%; justify-content: space-between; gap: 10px; padding: 8px 10px; border-radius: 8px; text-align: left; }
+  .menu button:hover, .menu button.sel { background: var(--raise-2); }
+  .menu .n { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .menu .c { color: var(--ink-3); font-variant-numeric: tabular-nums; flex: none; }
+  .menu .mh { color: var(--ink-3); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; padding: 6px 10px 4px; }
+  .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 6px; }
+  .menu .switch { color: var(--accent); }
+
+  /* question */
+  .qcard { margin-top: 6px; padding: 10px 12px; border-radius: 12px; background: var(--accent-soft); box-shadow: inset 0 0 0 1px rgba(243,135,74,.45); cursor: pointer; }
+  .qcard .k { color: var(--accent); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  .qcard .v { margin-top: 3px; -webkit-user-select: text; user-select: text; }
+  .qcard.sel { box-shadow: inset 0 0 0 1.5px var(--accent); }
+
+  /* steps */
+  .steps { list-style: none; margin: 10px 0 0; padding: 4px 10px 6px; position: relative; }
+  .steps li { position: relative; display: flex; align-items: center; gap: 12px; height: 31px; color: var(--ink-3); }
+  .steps li .box { width: 19px; height: 19px; border-radius: 5px; flex: none; box-shadow: inset 0 0 0 1.5px rgba(255,255,255,.18); display: grid; place-items: center; position: relative; z-index: 1; background: var(--glass); }
+  .steps li:not(:last-child) .box::after { content: ""; position: absolute; left: 50%; top: 19px; width: 1.5px; height: 12px; margin-left: -.75px; background: rgba(255,255,255,.12); }
+  .steps li.done { color: var(--ink); }
+  .steps li.done .box { background: var(--accent); box-shadow: none; }
+  .steps li.done .box svg { width: 12px; height: 12px; }
+  .steps li.now { color: var(--ink); font-weight: 500; }
+  .steps li.now .box { box-shadow: inset 0 0 0 2px var(--accent); }
+  .steps li.ask { color: var(--accent); }
+  .steps li.ask .box { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); font-size: 12px; font-weight: 700; }
+  .steps .lbl { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* extras: ship, suggestions, planning */
+  .extra { margin: 6px 0 2px; padding: 10px 12px; border-radius: 12px; background: var(--raise); box-shadow: inset 0 0 0 1px var(--line); }
+  .extra .h { color: var(--ink-3); font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .05em; margin-bottom: 6px; }
+  .sug { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
+  .sug .n { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .btn { font-size: 12.5px; font-weight: 600; padding: 5px 11px; border-radius: 8px; background: var(--raise-2); color: var(--ink-2); }
+  .btn.pri { background: var(--accent); color: #1b120c; }
+  .shiprow { display: flex; align-items: center; gap: 10px; }
+  .shiprow .n { flex: 1; color: var(--ink-2); }
+  .empty { color: var(--ink-3); text-align: center; padding: 14px 6px 10px; }
+
+  /* composer */
+  .composer { padding: 10px 14px 14px; }
+  .mode { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--accent); margin: 0 4px 6px; }
+  .mode button { color: var(--ink-3); font-size: 13px; }
+  .mode[hidden] { display: none; }
+  .duerow { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 2px 8px; }
+  .duerow[hidden] { display: none; }
+  .chip { font-size: 12px; padding: 4px 10px; border-radius: 99px; background: var(--raise-2); color: var(--ink-2); }
+  .chip.sel { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px rgba(243,135,74,.5); }
+  .duerow input { flex: 1; min-width: 110px; font: inherit; font-size: 12px; color: var(--ink); background: var(--raise); border: 0; border-radius: 99px; padding: 4px 10px; outline: none; box-shadow: inset 0 0 0 1px var(--line); }
+  .input { display: flex; align-items: center; gap: 8px; padding: 7px; border-radius: 14px; background: rgba(255,255,255,.05);
+           box-shadow: inset 0 0 0 1px rgba(243,135,74,.35), 0 0 0 0 transparent; transition: box-shadow .2s; }
+  .input:focus-within { box-shadow: inset 0 0 0 1px rgba(243,135,74,.8), 0 0 18px -6px rgba(243,135,74,.6); }
+  .input .plus, .input .send { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; flex: none; }
+  .input .plus { background: var(--raise-2); color: var(--ink-2); }
+  .input .plus.on { color: var(--accent); }
+  .input .send { background: rgba(243,135,74,.22); color: var(--accent); }
+  .input .send:disabled { opacity: .45; cursor: default; }
+  .input svg { width: 19px; height: 19px; }
+  textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; color: var(--ink); font: inherit; font-size: 15px;
+             line-height: 20px; height: 20px; max-height: 100px; padding: 0; -webkit-user-select: text; user-select: text; }
+  textarea::placeholder { color: var(--ink-3); }
+  .toast { color: var(--ink-3); font-size: 12px; min-height: 0; margin: 6px 4px 0; }
+  .toast:empty { display: none; }
+  .toast.err { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="win" id="win">
+  <header id="header">
+    <div class="lights" id="lights">
+      <button class="r" data-native="close" title="Close"></button>
+      <button class="y" data-native="minimize" title="Minimize"></button>
+      <button class="g" data-act="expand" title="Expand or collapse"></button>
+    </div>
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true">
+      <g stroke="#f3874a" stroke-width="2.1" stroke-linecap="round">
+        <path d="M12 2.6v6.2M12 15.2v6.2M2.6 12h6.2M15.2 12h6.2M5.4 5.4l4.3 4.3M14.3 14.3l4.3 4.3M18.6 5.4l-4.3 4.3M9.7 14.3l-4.3 4.3"/>
+      </g>
+    </svg>
+    <span class="sep"></span>
+    <span class="name">Agent</span>
+    <div class="tools">
+      <button id="pin" class="on" title="Keep on top">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.6 2.3a1 1 0 0 1 1.4 0l4.7 4.7a1 1 0 0 1 0 1.4l-1.4 1.4a1 1 0 0 1-1.1.2l-3.1 3.1.4 3.9a1 1 0 0 1-.3.8l-1.1 1.1a1 1 0 0 1-1.4 0l-3.3-3.3-5.2 5.2a1 1 0 1 1-1.4-1.4l5.2-5.2-3.3-3.3a1 1 0 0 1 0-1.4l1.1-1.1a1 1 0 0 1 .8-.3l3.9.4 3.1-3.1a1 1 0 0 1 .2-1.1z"/></svg>
+      </button>
+      <button data-native="minimize" title="Minimize">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 12h12"/></svg>
+      </button>
+      <button data-act="expand" title="Expand or collapse">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H5a1 1 0 0 0-1 1v4M15 4h4a1 1 0 0 1 1 1v4M9 20H5a1 1 0 0 1-1-1v-4M15 20h4a1 1 0 0 0 1-1v-4"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <section class="status">
+    <div class="hero" id="hero">
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <linearGradient id="ct" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffc39a"/><stop offset="1" stop-color="#f59a5e"/></linearGradient>
+          <linearGradient id="cl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e9783a"/><stop offset="1" stop-color="#b9541f"/></linearGradient>
+          <linearGradient id="cr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f58c4c"/><stop offset="1" stop-color="#d0642a"/></linearGradient>
+        <g id="cube">
+          <path d="M0 -9 L10 -4 L0 1 L-10 -4 Z" fill="url(#ct)"/>
+          <path d="M-10 -4 L0 1 L0 13 L-10 8 Z" fill="url(#cl)"/>
+          <path d="M10 -4 L0 1 L0 13 L10 8 Z" fill="url(#cr)"/>
+        </g>
+        </defs>
+        <use href="#cube" transform="translate(30 17) scale(1.25)" opacity=".8"/>
+        <use href="#cube" transform="translate(20 33) scale(1.25)"/>
+        <use href="#cube" transform="translate(40 37) scale(1.25)"/>
+      </svg>
+    </div>
+    <div class="stxt">
+      <div class="srow"><span class="stitle" id="sTitle">Connecting…</span><span id="sRight"></span></div>
+      <div class="ssub" id="sSub">&nbsp;</div>
+      <div class="bar"><i id="barFill"></i></div>
+    </div>
+  </section>
+
+  <div class="body" id="body">
+    <div id="projWrap"></div>
+    <ul class="steps" id="steps"></ul>
+    <div id="extras"></div>
+    <div id="qWrap"></div>
+  </div>
+
+  <div class="composer">
+    <div class="mode" id="mode" hidden></div>
+    <div class="duerow" id="dueRow" hidden>
+      <button class="chip" data-due="today">Today</button>
+      <button class="chip" data-due="tomorrow">Tomorrow</button>
+      <button class="chip" data-due="friday">Friday</button>
+      <button class="chip" data-due="+7d">Next week</button>
+      <input id="dueText" placeholder="or a date…">
+    </div>
+    <div class="input">
+      <button class="plus" id="plus" title="Set a deadline">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <textarea id="msg" rows="1" placeholder="Message Agent…"></textarea>
+      <button class="send" id="send" title="Send">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M21 3 3 10.5l7 2.5 2.5 7L21 3z"/><path d="m10 13 4.5-4.5"/></svg>
+      </button>
+    </div>
+    <div class="toast" id="toast"></div>
+  </div>
+</div>
+
+<script>
+const token = new URLSearchParams(location.hash.slice(1)).get("t") || "";
+const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.signoff;
+if (!native) { document.body.classList.add("web"); document.getElementById("lights").style.visibility = "hidden"; }
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const say = (msg) => native && native.postMessage(msg);
+
+let S = null;            // last state from the server
+let goalKey = null;      // which request the project card shows (null = most relevant)
+let replyTo = null;      // task id the message bar answers, or null for new work
+let replyDismissed = new Set();
+let due = "";
+let menuOpen = false, collapsed = false, pinned = true, busy = false;
+
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? "POST" : "GET",
+    headers: {"X-Signoff-Token": token, "Content-Type": "application/json"},
+    body: body ? JSON.stringify(body) : undefined });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || `error ${r.status}`);
+  return data;
+}
+function toast(msg, err) { const t = $("toast"); t.textContent = msg || ""; t.className = "toast" + (err ? " err" : ""); if (msg) setTimeout(() => { if (t.textContent === msg) t.textContent = ""; postHeight(); }, 4000); postHeight(); }
+
+function fmtDue(d, today) {
+  if (!d) return "No deadline";
+  const dt = new Date(d + "T12:00:00"), t = new Date(today + "T12:00:00");
+  const days = Math.round((dt - t) / 864e5);
+  if (days < 0) return `Overdue · was due ${dt.toLocaleDateString([], {month: "short", day: "numeric"})}`;
+  if (days === 0) return "Due: Today";
+  if (days === 1) return "Due: Tomorrow";
+  if (days < 7) return "Due: " + dt.toLocaleDateString([], {weekday: "long"});
+  return "Due: " + dt.toLocaleDateString([], {month: "short", day: "numeric"});
+}
+function progress(g) {
+  if (!g || !g.total) return 0;
+  let p = g.done;
+  for (const t of g.tasks) { if (t.status === "building") p += .35; if (t.status === "reviewing") p += .75; }
+  return Math.round(100 * Math.min(p, g.total) / g.total);
+}
+const DONE = new Set(["landed", "ready", "shipped", "approved"]);
+const check = `<svg viewBox="0 0 24 24" fill="none" stroke="#1b120c" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`;
+
+function render(s) {
+  S = s;
+  const r = s.runner;
+  const goals = s.goals || [];
+  const g = goals.find((x) => x.goal === goalKey) || goals[0] || null;
+  if (g && goalKey && g.goal !== goalKey) goalKey = null;
+
+  // ---- status card
+  const qs = s.questions || [];
+  let title, sub, right = "", heroIdle = false;
+  const active = r.active_all || (r.active ? [r.active] : []);
+  if (!r.on) {
+    title = "Paused"; sub = "The runner is off"; heroIdle = true;
+    right = `<button class="pill" id="startBtn">Start</button>`;
+  } else if (r.paused_until) {
+    const t = new Date(r.paused_until).toLocaleTimeString([], {hour: "numeric", minute: "2-digit"});
+    title = "Waiting"; sub = `Usage limit reached · back around ${t}`; heroIdle = true;
+  } else if (active.length) {
+    const a = active[0];
+    title = "Working";
+    sub = `${a.status === "reviewing" ? "Checking: " : ""}${a.title}…` + (active.length > 1 ? `  +${active.length - 1} more` : "");
+  } else if ((s.queued || []).length) {
+    title = "Starting"; sub = `Next up: ${s.queued[0].title}`;
+  } else if (qs.length) {
+    title = "Needs you"; sub = qs[0].question || qs[0].last; heroIdle = true;
+  } else if ((s.planning || []).length) {
+    title = "Planning"; sub = `Splitting “${s.planning[0]}” into tasks…`;
+  } else {
+    title = "All caught up"; sub = "Tell it what you want next"; heroIdle = true;
+  }
+  const pct = progress(g);
+  if (!right && g) right = `<span class="pct">${pct}%</span>`;
+  $("sTitle").textContent = title;
+  $("sSub").textContent = sub;
+  $("sRight").innerHTML = right;
+  $("hero").className = "hero" + (heroIdle ? " idle" : "");
+  $("barFill").style.width = (g ? pct : 0) + "%";
+  const sb = $("startBtn"); if (sb) sb.onclick = () => act("/api/start", {}, "Starting…");
+
+  // ---- project card + menu (always there: it's also where you switch projects)
+  const planningNew = (s.planning || []).length && (!g || g.done === g.total);
+  {
+    const late = g && g.due && g.due < s.today;
+    const title = planningNew ? s.planning[0] : g ? g.title : s.project;
+    const sub = planningNew ? "Planning the tasks…" : g ? `${fmtDue(g.due, s.today)} · ${g.done}/${g.total} done` : "No requests yet · type one below";
+    $("projWrap").innerHTML = `
+      <div class="proj${menuOpen ? " open" : ""}">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M13.5 4.5l-3 15"/></svg></div>
+        <div class="pt"><div class="t">${esc(title)}</div><div class="d${late ? " late" : ""}">${esc(sub)}</div></div>
+        <button class="chev" id="chev" title="Requests and projects"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+      </div>
+      <div class="menu${menuOpen ? " open" : ""}">
+        ${goals.length ? `<div class="mh">Requests</div>` + goals.map((x, i) => `
+          <button data-goal="${i}" class="${x === g ? "sel" : ""}"><span class="n">${esc(x.title)}</span><span class="c">${x.done}/${x.total}</span></button>`).join("") + "<hr>" : ""}
+        <div class="mh">Project · ${esc(s.project)}</div>
+        <button class="switch" id="switchProj"><span class="n">Open another project…</span></button>
+      </div>`;
+    $("chev").onclick = () => { menuOpen = !menuOpen; render(S); };
+    document.querySelectorAll("[data-goal]").forEach((b) => b.onclick = () => { goalKey = goals[+b.dataset.goal].goal; menuOpen = false; render(S); });
+    $("switchProj").onclick = switchProject;
+  }
+
+  // ---- question card: the message bar answers it
+  const openQ = qs.filter((q) => !replyDismissed.has(q.id));
+  if (replyTo && !qs.some((q) => q.id === replyTo)) replyTo = null;
+  if (!replyTo && openQ.length) replyTo = openQ[0].id;
+  const q = qs.find((x) => x.id === replyTo);
+  $("qWrap").innerHTML = qs.map((x) => `
+    <div class="qcard${x.id === replyTo ? " sel" : ""}" data-q="${x.id}">
+      <div class="k">#${x.id} ${x.status === "question" ? "asks" : "needs you"} · ${esc(x.title)}</div>
+      <div class="v">${esc(x.question || x.last)}</div>
+    </div>`).join("");
+  document.querySelectorAll("[data-q]").forEach((el) => el.onclick = () => { replyTo = el.dataset.q; replyDismissed.delete(replyTo); render(S); $("msg").focus(); });
+  const mode = $("mode");
+  if (q) {
+    mode.hidden = false;
+    mode.innerHTML = `Replying to #${esc(q.id)} <button id="cancelReply" title="Send new work instead">✕</button>`;
+    $("cancelReply").onclick = () => { replyDismissed.add(q.id); replyTo = null; render(S); };
+    $("msg").placeholder = "Answer the agent…  (or “drop”)";
+  } else {
+    mode.hidden = true;
+    $("msg").placeholder = "Message Agent…";
+  }
+
+  // ---- steps
+  $("steps").innerHTML = g ? g.tasks.map((t) => {
+    const cls = DONE.has(t.status) ? "done" : (t.status === "building" || t.status === "reviewing") ? "now"
+              : (t.status === "question" || t.status === "needs-you") ? "ask" : "";
+    const box = cls === "done" ? check : cls === "ask" ? "?" : "";
+    const label = esc(t.title) + (cls === "now" ? "…" : "");
+    return `<li class="${cls}" title="${esc(t.done_when)}"><span class="box">${box}</span><span class="lbl">${label}</span></li>`;
+  }).join("") : "";
+  $("steps").style.display = g && !planningNew ? "" : "none";
+
+  // ---- extras
+  let ex = "";
+  if ((s.planning || []).length && active.length) {
+    ex += `<div class="extra"><div class="h">Planning</div>${s.planning.map((p) => `<div class="sug"><span class="n">${esc(p)}</span></div>`).join("")}</div>`;
+  }
+  const landed = s.landed || [];
+  if (landed.length && s.auto_land) {
+    ex += `<div class="extra shiprow"><span class="n">${landed.length} finished task${landed.length > 1 ? "s" : ""} ready for main</span><button class="btn pri" id="ship">Ship</button></div>`;
+  }
+  const sug = s.suggested || [];
+  if (sug.length) {
+    ex += `<div class="extra"><div class="h">Suggested next</div>${sug.map((t) => `
+      <div class="sug" title="${esc(t.done_when)}"><span class="n">${esc(t.title)}</span>
+        <button class="btn pri" data-accept="${t.id}">Do it</button><button class="btn" data-drop="${t.id}">Skip</button></div>`).join("")}</div>`;
+  }
+
+  $("extras").innerHTML = ex;
+  const ship = $("ship"); if (ship) ship.onclick = () => act("/api/ship", {}, null);
+  document.querySelectorAll("[data-accept]").forEach((b) => b.onclick = () => act("/api/accept", {id: b.dataset.accept}, "Queued."));
+  document.querySelectorAll("[data-drop]").forEach((b) => b.onclick = () => act("/api/drop", {id: b.dataset.drop}, "Skipped."));
+
+  $("body").classList.toggle("collapsed", collapsed);
+  postHeight();
+}
+
+async function switchProject() {
+  menuOpen = false; render(S);
+  try {
+    const r = await api("/api/switch", {});
+    if (r.close) { toast("Opening…"); setTimeout(() => say({type: "close"}), 300); }
+    else toast(r.message || "");
+  } catch (e) { toast(e.message, true); }
+}
+
+async function act(path, body, okMsg) {
+  if (busy) return; busy = true;
+  try { const r = await api(path, body); toast(r.message || okMsg || "Done."); }
+  catch (e) { toast(e.message, true); }
+  finally { busy = false; refresh(); }
+}
+
+async function send() {
+  const text = $("msg").value.trim();
+  if (!text) return;
+  $("send").disabled = true;
+  try {
+    if (replyTo) {
+      await api("/api/answer", {id: replyTo, text});
+      toast(text.toLowerCase() === "drop" ? "Dropped." : "Thanks, back to work.");
+      replyTo = null;
+    } else {
+      await api("/api/plan", {text, due: ($("dueText").value.trim() || due)});
+      toast("Got it. Planning the tasks now.");
+      setDue(""); $("dueText").value = ""; $("dueRow").hidden = true; $("plus").classList.remove("on");
+    }
+    $("msg").value = ""; grow();
+  } catch (e) { toast(e.message, true); }
+  finally { $("send").disabled = false; refresh(); }
+}
+
+function setDue(v) {
+  due = v;
+  document.querySelectorAll("[data-due]").forEach((c) => c.classList.toggle("sel", c.dataset.due === v));
+}
+function grow() { const m = $("msg"); m.style.height = "20px"; m.style.height = Math.min(m.scrollHeight, 100) + "px"; postHeight(); }
+let lastH = 0;
+function postHeight() {
+  requestAnimationFrame(() => {
+    const h = Math.ceil($("win").getBoundingClientRect().height);
+    if (h !== lastH) { lastH = h; say({type: "height", value: h}); }
+  });
+}
+
+$("send").onclick = send;
+$("msg").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+$("msg").addEventListener("input", grow);
+$("plus").onclick = () => { const row = $("dueRow"); row.hidden = !row.hidden; $("plus").classList.toggle("on", !row.hidden); postHeight(); };
+document.querySelectorAll("[data-due]").forEach((c) => c.onclick = () => { setDue(due === c.dataset.due ? "" : c.dataset.due); $("dueText").value = ""; });
+document.querySelectorAll("[data-native]").forEach((b) => b.onclick = () => say({type: b.dataset.native}));
+document.querySelectorAll("[data-act=expand]").forEach((b) => b.onclick = () => { collapsed = !collapsed; if (S) render(S); });
+$("pin").onclick = () => { pinned = !pinned; $("pin").classList.toggle("on", pinned); say({type: "pin", value: pinned}); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && menuOpen) { menuOpen = false; render(S); } });
+
+async function refresh() {
+  try {
+    const s = await api("/api/state");
+    // don't redraw under the user's cursor while they pick from the menu
+    render(s);
+  } catch (e) {
+    $("sTitle").textContent = "Can't reach signoff"; $("sSub").textContent = e.message; postHeight();
+  }
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

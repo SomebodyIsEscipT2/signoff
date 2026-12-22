@@ -1,8 +1,8 @@
 {
   "name": "signoff",
   "displayName": "Signoff",
-  "version": "0.1.0",
-  "description": "A task queue your AI agents keep working through while you're away. Each task is built in its own git worktree, checked by a different AI, and waits for your approval. Nothing merges without you.",
+  "version": "0.5.0",
+  "description": "An AI teammate that keeps working beside you: give it what you want and by when, and it builds, gets a second AI to review, fixes failures, asks you only when it must, and suggests what to do next. Nothing reaches your main branch without you.",
   "author": { "name": "VPoint Industries", "url": "https://vpointindu.com" },
   "license": "MIT",
   "keywords": ["queue", "autonomous", "review", "codex", "worktree", "approval"]
