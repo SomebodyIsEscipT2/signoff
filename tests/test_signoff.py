@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -597,6 +598,213 @@ class ParallelTest(Base):
             self.assertEqual(pr.returncode, 0)
         files = sorted(p.name.split("-")[0] for p in (self.repo / ".signoff/tasks").glob("*.md"))
         self.assertEqual(files, [f"{i:03d}" for i in range(1, 9)])
+
+
+class CombinedTest(Base):
+    """Work that passes on its own must also pass once it's merged with everything else."""
+
+    CHECK = "for f in test_*.py; do python3 -B $f || exit 1; done"
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "shop.py").write_text("def price():\n    return 5\n")
+        (self.repo / "test_shop.py").write_text("import shop\nassert shop.price() == 5\n")
+        self.commit("shop")
+        # Task 1 renames price() to cost(). Task 2 adds a cart that calls price(), and only
+        # uses cost() once it's told about the failure. Each is fine alone; together they break.
+        self.fake("builder_clash", f"""
+            import sys, re, pathlib
+            prompt = sys.stdin.read()
+            tid = re.search(r"Task #(\\d+)", prompt).group(1)
+            if tid == "1":
+                pathlib.Path("shop.py").write_text("def cost():\\n    return 5\\n")
+                pathlib.Path("test_shop.py").write_text("import shop\\nassert shop.cost() == 5\\n")
+            else:
+                pathlib.Path({self.tmp.name!r}, "cart_prompt.txt").write_text(prompt)
+                name = "cost" if "combined test FAIL" in prompt else "price"
+                pathlib.Path("cart.py").write_text(f"import shop\\ndef total(n):\\n    return shop.{{name}}() * n\\n")
+                pathlib.Path("test_cart.py").write_text("import cart\\nassert cart.total(2) == 10\\n")
+            print("done, all tests pass")
+        """)
+        # the same clash, but the cart is never fixed
+        self.fake("builder_stubborn", """
+            import sys, re, pathlib
+            tid = re.search(r"Task #(\\d+)", sys.stdin.read()).group(1)
+            if tid == "1":
+                pathlib.Path("shop.py").write_text("def cost():\\n    return 5\\n")
+                pathlib.Path("test_shop.py").write_text("import shop\\nassert shop.cost() == 5\\n")
+            else:
+                pathlib.Path("cart.py").write_text("import shop\\ndef total(n):\\n    return shop.price() * n\\n")
+                pathlib.Path("test_cart.py").write_text("import cart\\nassert cart.total(2) == 10\\n")
+            print("done, all tests pass")
+        """)
+
+    def commit(self, msg):
+        sh(["git", "add", "-A"], self.repo, self.env)
+        sh(["git", "commit", "-q", "-m", msg], self.repo, self.env)
+
+    def head(self, ref="main"):
+        return sh(["git", "rev-parse", ref], self.repo).stdout.strip()
+
+    def clash(self, builder, *init):
+        """Build both tasks from the same starting point, then review them one after the other."""
+        self.so("init", "--test", self.CHECK, *init)
+        self.so("add", "Rename price", "--done", "x")
+        self.so("add", "Add cart", "--done", "x")
+        for tid in ("1", "2"):
+            wt = Path(self.so("claim", tid).stdout.split("Work in: ")[1].strip())
+            env = dict(self.env)
+            subprocess.run([sys.executable, str(self.bin / f"{builder}.py")], input=f"Task #{tid}",
+                           cwd=wt, text=True, env=env, check=True, capture_output=True)
+            sh(["git", "add", "-A"], wt, self.env)
+            sh(["git", "commit", "-q", "-m", f"task {tid}"], wt, self.env)
+            self.so("submit", tid, cwd=wt)
+
+    def passes(self, ref):
+        """Do the tests pass on a clean copy of this commit?"""
+        copy = Path(self.tmp.name) / f"copy-{ref.replace('/', '-')}"
+        sh(["git", "clone", "-q", str(self.repo), str(copy)], self.repo)
+        sh(["git", "checkout", "-q", self.head(ref)], copy)
+        return subprocess.run(self.CHECK, shell=True, cwd=copy, capture_output=True).returncode == 0
+
+    def test_work_that_only_breaks_when_merged_never_reaches_staging(self):
+        self.clash("builder_clash")
+        self.so("review", "1")
+        self.so("review", "2")
+        self.assertEqual(self.status(1), "landed")
+        self.assertEqual(self.status(2), "queued")
+        self.assertIn("combined test FAIL", self.so("show", "2").stdout)
+        self.assertTrue(self.passes("signoff/staging"))
+
+    def test_builder_sees_the_combined_failure_and_fixes_it(self):
+        self.clash("builder_clash")
+        self.so("review", "1")
+        self.so("review", "2")
+        self.so("run", "--max", "1", builder="builder_clash")
+        self.assertEqual(self.status(2), "landed")
+        self.assertIn("has no attribute 'price'", Path(self.tmp.name, "cart_prompt.txt").read_text())
+        self.so("ship")
+        self.assertEqual(self.status(2), "shipped")
+        self.assertTrue(self.passes("main"))
+
+    def test_work_that_keeps_breaking_the_merge_asks_you(self):
+        self.clash("builder_stubborn", "--max-attempts", "2")
+        self.so("review", "1")
+        self.so("review", "2")
+        self.so("run", "--max", "5", builder="builder_stubborn")
+        self.assertEqual(self.status(2), "question")
+        self.assertTrue(self.passes("signoff/staging"))
+
+    def break_main_under_staging(self):
+        """Land the rename in staging while main gains a new use of the old name."""
+        self.so("init", "--test", self.CHECK)
+        self.so("add", "Rename price", "--done", "x")
+        self.so("run", "--max", "1", builder="builder_clash")
+        self.assertEqual(self.status(1), "landed")
+        (self.repo / "test_new.py").write_text("import shop\nassert shop.price() == 5\n")
+        self.commit("someone else's work")
+
+    def test_ship_refuses_when_the_result_would_break_main(self):
+        self.break_main_under_staging()
+        before = self.head()
+        r = self.so("ship", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing shipped", r.stderr)
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.status(1), "landed")
+        self.assertEqual(sh(["git", "status", "--porcelain"], self.repo).stdout, "")
+
+    def test_a_fix_task_unblocks_a_refused_ship(self):
+        self.break_main_under_staging()
+        self.so("ship", check=False)
+        self.fake("builder_fix", """
+            import sys, pathlib
+            sys.stdin.read()
+            pathlib.Path("test_new.py").write_text("import shop\\nassert shop.cost() == 5\\n")
+            print("done")
+        """)
+        self.so("add", "Fix the new test", "--done", "x")
+        self.so("run", "--max", "1", builder="builder_fix")
+        self.so("ship")
+        self.assertEqual(self.status(2), "shipped")
+        self.assertTrue(self.passes("main"))
+
+    def test_a_landing_problem_stops_and_asks_instead_of_reviewing_forever(self):
+        self.so("init", "--test", "true")
+        self.so("add", "Add hello", "--done", "x")
+        self.so("claim", "1")
+        staging = self.repo / ".signoff/worktrees/staging"
+        (staging / "hello.txt").write_text("in the way\n")  # blocks git from updating staging
+        wt = self.repo / ".signoff/worktrees/001"
+        (wt / "hello.txt").write_text("hello\n")
+        sh(["git", "add", "-A"], wt, self.env)
+        sh(["git", "commit", "-q", "-m", "hello"], wt, self.env)
+        self.so("submit", "1", cwd=wt)
+        self.so("review", "1")
+        self.assertEqual(self.status(1), "needs-you")
+        self.assertIn("couldn't land", self.so("show", "1").stdout)
+
+    def test_approve_refuses_when_the_result_would_break_main(self):
+        self.clash("builder_clash", "--no-auto-land")
+        self.so("review", "1")
+        self.so("review", "2")
+        self.so("approve", "1")
+        before = self.head()
+        r = self.so("approve", "2", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("nothing merged", r.stderr)
+        self.assertEqual(self.head(), before)
+        self.assertEqual(self.status(2), "queued")
+        self.assertTrue(self.passes("main"))
+
+    def test_the_same_code_is_not_tested_twice(self):
+        runs = Path(self.tmp.name) / "runs.txt"
+        self.so("init", "--test", f"echo run >> {runs}")
+        self.so("add", "Rename price", "--done", "x")
+        self.so("run", "--max", "1", builder="builder_clash")
+        self.so("ship")
+        self.assertEqual(self.status(1), "shipped")
+        self.assertEqual(runs.read_text().count("run"), 1)
+
+    def test_scratch_copies_are_removed(self):
+        self.clash("builder_clash")
+        self.so("review", "1")
+        self.so("review", "2")
+        self.assertEqual(list((self.repo / ".signoff/worktrees").glob("check-*")), [])
+
+    def test_the_queue_stays_usable_while_the_combined_test_runs(self):
+        tmp = Path(self.tmp.name)
+        self.so("init", "--test", "true")
+        self.so("add", "Rename price", "--done", "x")
+        self.so("run", "--max", "1", builder="builder_clash")
+        (self.repo / "other.txt").write_text("main moved on\n")
+        self.commit("other")
+        waiter = self.fake("waiter", f"""
+            import pathlib, sys, time
+            tmp = pathlib.Path({self.tmp.name!r})
+            (tmp / "started").touch()
+            end = time.time() + 20
+            while time.time() < end:
+                if (tmp / "go").exists(): sys.exit(0)
+                time.sleep(0.05)
+            sys.exit(1)
+        """)
+        cfg = self.repo / ".signoff/config.json"
+        cfg.write_text(cfg.read_text().replace('"test_cmd": "true"', f'"test_cmd": "{sys.executable} {waiter}"'))
+        ship = subprocess.Popen([sys.executable, CLI, "ship"], cwd=self.repo, env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(200):
+                if (tmp / "started").exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue((tmp / "started").exists(), "ship never ran the tests")
+            self.so("add", "Added meanwhile", "--done", "x")
+        finally:
+            (tmp / "go").touch()
+            out, err = ship.communicate(timeout=60)
+        self.assertEqual(ship.returncode, 0, err)
+        self.assertEqual(self.status(1), "shipped")
 
 
 class OpenAndAppTest(Base):

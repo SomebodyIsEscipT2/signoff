@@ -72,6 +72,7 @@ Prefer approving tasks one by one? `signoff init --no-auto-land`, then `signoff 
 - The builder gets limited tools: Claude runs with `--permission-mode dontAsk` and an allow-list (read and edit files, read-only git, your test command); Codex runs in its `workspace-write` sandbox. Reviewers and the suggester are read-only.
 - **Your test command runs outside those sandboxes.** signoff runs it itself, with your normal user permissions, on code an agent just wrote. Only queue work in repos where you'd be comfortable running an agent's changes, or run signoff in a container or VM.
 - Agents never commit, push, or merge. signoff commits the builder's work to the task branch and merges passing work into `signoff/staging` only. Your base branch changes only when you run `signoff ship` (or `approve`), which refuses if your checkout has uncommitted changes. Nothing is ever pushed.
+- **Work is tested together, not just alone.** Before a task lands, signoff merges it with everything else in a scratch copy and runs your tests on the result. If that fails, the task goes back to the builder with the failure. `ship` and `approve` do the same against your base branch, and merge exactly the commit that was tested. Without a test command (`signoff init --test`), only the reviewer checks the work.
 - If a task overlaps work that landed first, it's rebuilt on the latest staging and reviewed again instead of leaving a conflict.
 - Suggested tasks never run until you accept them.
 - Every agent's full output is kept in `.signoff/logs/`; the runner's own log is `.signoff/runner.log` when autostarted.
@@ -90,6 +91,6 @@ python3 -m unittest discover -s tests
 No dependencies and no AI accounts needed: the tests use fake agents.
 
 ## Status
-v0.5, early. Tested on macOS with 56 automated tests (fake agents) plus real runs in both directions (Claude builds + Codex reviews, and the reverse). Notifications use macOS Notification Center (top right); Linux uses `notify-send`. Windows is untested.
+v0.5, early. Tested on macOS with 66 automated tests (fake agents) plus real runs in both directions (Claude builds + Codex reviews, and the reverse). Notifications use macOS Notification Center (top right); Linux uses `notify-send`. Windows is untested.
 
 MIT licensed. Made by [VPoint Industries](https://vpointindu.com).

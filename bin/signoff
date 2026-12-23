@@ -386,15 +386,27 @@ def submit(q, tid, summary=""):
     return t
 
 
-@locked
 def verdict(q, tid, passed, notes=""):
+    t = record_verdict(q, tid, passed, notes)
+    # Landing runs the tests, so it must not happen while holding the queue lock.
+    if not passed or t["status"] != "reviewing":
+        return t
+    try:
+        return land(q, tid)
+    except SignoffError as e:
+        # Left as "reviewing", the runner would pay for the same review again and again.
+        return block(q, tid, f"it passed review but couldn't land: {e}")
+
+
+@locked
+def record_verdict(q, tid, passed, notes=""):
     t = q.load(tid)
     require(t, "reviewing")
     if passed:
         log(t, "review PASS" + (f": {notes}" if notes else ""))
         if q.config().get("auto_land"):
             q.save(t)
-            return land(q, t["id"])
+            return t
         t["status"] = "ready"
         log(t, "waiting for your approval")
     elif int(t["attempts"]) >= q.max_attempts():
@@ -486,89 +498,203 @@ def ensure_lane(q):
     return True
 
 
+# ---------- the combined test ----------
+# A task can pass alone and still break once it's merged with other work. So every merge is
+# made in a scratch copy first, tested there, and only then does the real branch move, to
+# exactly the commit that was tested.
+
+def rev(q, ref):
+    return git(["rev-parse", "--verify", f"{ref}^{{commit}}"], q.root)
+
+
+def test_key(q, commit, cwd=None):
+    """Names 'these files under this test command', so the same code isn't tested twice."""
+    return f"{git(['rev-parse', f'{commit}^{{tree}}'], cwd or q.root)} {q.config().get('test_cmd', '')}"
+
+
+def already_passed(q, key):
+    f = q.dir / "tested.json"
+    return f.exists() and key in json.loads(f.read_text())
+
+
 @locked
-def land(q, tid):
-    """Merge a reviewed task into the staging branch. Your main branch is never touched."""
-    t = q.load(tid)
-    require(t, "reviewing", "ready")
-    wt = staging_worktree(q)
-    ensure_lane(q)
-    p = subprocess.run(["git", "-c", "user.name=signoff", "-c", "user.email=signoff@localhost",
-                        "merge", "--no-ff", t["branch"], "-m", f"signoff #{t['id']}: {t['title']}"],
-                       cwd=wt, capture_output=True, text=True)
-    if p.returncode != 0:
-        git(["merge", "--abort"], wt, check=False)
-        cleanup(q, t, delete_branch=True)
-        t["status"] = "queued"
-        t["attempts"] = "0"
-        log(t, f"overlaps work that landed first; rebuilding on the latest {STAGING_BRANCH}")
-        q.save(t)
-        return t
+def remember_pass(q, key):
+    f = q.dir / "tested.json"
+    keys = json.loads(f.read_text()) if f.exists() else []
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps([k for k in keys if k != key][-99:] + [key]))
+    tmp.replace(f)
+
+
+def try_merge(q, into, commit, msg, as_owner=False):
+    """Merge commit onto into in a scratch copy and run the tests on the result.
+    Returns (outcome, merged commit, test output); outcome is "ok", "conflict" or "red"."""
+    wt = q.wt_dir / f"check-{secrets.token_hex(4)}"
+    ident = [] if as_owner else ["-c", "user.name=signoff", "-c", "user.email=signoff@localhost"]
+    try:
+        with queue_lock(q):
+            git(["worktree", "add", "--detach", str(wt), into], q.root)
+            p = subprocess.run(["git", *ident, "merge", "--no-ff", commit, "-m", msg],
+                               cwd=wt, capture_output=True, text=True)
+            if p.returncode != 0:
+                if git(["ls-files", "--unmerged"], wt):
+                    return "conflict", None, ""
+                raise SignoffError(f"git merge failed: {p.stderr.strip() or p.stdout.strip()}")
+            merged = git(["rev-parse", "HEAD"], wt)
+        if q.config().get("test_cmd"):
+            key = test_key(q, merged)
+            if not already_passed(q, key):
+                ok, output = run_tests(q, wt)
+                if not ok:
+                    return "red", merged, output
+                remember_pass(q, key)
+        return "ok", merged, ""
+    finally:
+        with queue_lock(q):
+            git(["worktree", "remove", "--force", str(wt)], q.root, check=False)
+            git(["worktree", "prune"], q.root, check=False)
+
+
+def back_for_rebuild(q, t, why):
+    """The task's changes conflict with newer work: start it over on the latest code."""
     cleanup(q, t, delete_branch=True)
-    t["status"] = "landed"
-    log(t, f"landed in {STAGING_BRANCH}")
+    t["status"] = "queued"
+    t["attempts"] = "0"
+    log(t, why)
     q.save(t)
     return t
 
 
-@locked
-def ship(q):
-    """Owner only: merge everything that landed in staging into the base branch."""
-    cfg = q.config()
-    base = cfg["base_branch"]
-    if not git(["branch", "--list", STAGING_BRANCH], q.root):
-        raise SignoffError("nothing has landed yet")
-    if int(git(["rev-list", "--count", f"{base}..{STAGING_BRANCH}"], q.root) or 0) == 0:
-        raise SignoffError(f"nothing new in {STAGING_BRANCH}")
-    current = git(["rev-parse", "--abbrev-ref", "HEAD"], q.root)
-    if current != base:
-        raise SignoffError(f"switch your main checkout to {base} first (it's on {current})")
-    if git(["status", "--porcelain", "--untracked-files=no"], q.root):
-        raise SignoffError("your main checkout has uncommitted changes; commit or stash them first")
-    p = subprocess.run(["git", "merge", "--no-ff", STAGING_BRANCH, "-m",
-                        f"Ship signoff work from {STAGING_BRANCH}"], cwd=q.root, capture_output=True, text=True)
-    if p.returncode != 0:
-        git(["merge", "--abort"], q.root, check=False)
-        raise SignoffError(f"{STAGING_BRANCH} conflicts with {base}; nothing changed")
-    shipped = []
-    for t in q.all():
-        if t["status"] == "landed":
-            t["status"] = "shipped"
-            log(t, f"shipped into {base}")
-            q.save(t)
-            shipped.append(t)
-    return shipped
+def back_for_repair(q, t, into, into_name, output):
+    """The merged result fails the tests. Bring the other work into the task's branch, so the
+    builder has its own changes and can see the same failure, and send it back."""
+    problem = f"combined test FAIL: this works alone, but the tests fail once it's merged with {into_name}: {tail(output, 400)}"
+    wt = q.worktree_path(t)
+    p = subprocess.run(["git", "-c", "user.name=signoff", "-c", "user.email=signoff@localhost",
+                        "merge", "--no-edit", into], cwd=wt, capture_output=True, text=True) if wt.exists() else None
+    if p is None or p.returncode != 0:
+        if p is not None:
+            git(["merge", "--abort"], wt, check=False)
+        cleanup(q, t, delete_branch=True)
+    if int(t["attempts"]) >= q.max_attempts():
+        log(t, problem)
+        q.save(t)
+        return ask(q, t["id"], f"I tried {t['attempts']} times and it still breaks when merged with {into_name}. "
+                   f"Last problem: {tail(output, 300)} How should I handle it? (Or say 'drop' to give up.)")
+    t["status"] = "queued"
+    log(t, problem)
+    q.save(t)
+    return t
 
 
-@locked
-def approve(q, tid):
-    t = q.load(tid)
-    require(t, "ready")
+def land(q, tid):
+    """Merge a reviewed task into the staging branch, if the tests pass on the merged result.
+    Your main branch is never touched."""
+    tries = 4
+    for n in range(1, tries + 1):
+        # The tests run without the queue lock. If other work lands meanwhile, the result is
+        # out of date, so go again; the last try holds the lock so it can't be overtaken.
+        with queue_lock(q) if n == tries else contextlib.nullcontext():
+            with queue_lock(q):
+                t = q.load(tid)
+                require(t, "reviewing", "ready")
+                ensure_lane(q)
+                lane, work = rev(q, STAGING_BRANCH), rev(q, t["branch"])
+            outcome, merged, output = try_merge(q, lane, work, f"signoff #{t['id']}: {t['title']}")
+            with queue_lock(q):
+                t = q.load(tid)
+                require(t, "reviewing", "ready")
+                if (rev(q, STAGING_BRANCH), rev(q, t["branch"])) != (lane, work):
+                    continue
+                if outcome == "conflict":
+                    return back_for_rebuild(q, t, "overlaps work that landed first; rebuilding on the "
+                                                  f"latest {STAGING_BRANCH}")
+                if outcome == "red":
+                    return back_for_repair(q, t, lane, STAGING_BRANCH, output)
+                git(["merge", "--ff-only", merged], staging_worktree(q))
+                cleanup(q, t, delete_branch=True)
+                t["status"] = "landed"
+                log(t, f"landed in {STAGING_BRANCH}" + (" (combined test passed)" if q.config().get("test_cmd")
+                                                       else " (no test command set, so the merged result wasn't tested)"))
+                q.save(t)
+                return t
+    raise SignoffError(f"task #{tid} changed while it was being landed")
+
+
+def owner_checkout_ready(q):
+    """Refuse to merge into the owner's checkout unless it's on the base branch and clean."""
     base = q.config()["base_branch"]
     current = git(["rev-parse", "--abbrev-ref", "HEAD"], q.root)
     if current != base:
         raise SignoffError(f"switch your main checkout to {base} first (it's on {current})")
     if git(["status", "--porcelain", "--untracked-files=no"], q.root):
         raise SignoffError("your main checkout has uncommitted changes; commit or stash them first")
-    p = subprocess.run(["git", "merge", "--no-ff", t["branch"], "-m",
-                        f"Merge signoff #{t['id']}: {t['title']}"], cwd=q.root, capture_output=True, text=True)
-    if p.returncode != 0:
-        # Newer work landed on the base branch and overlaps this task. Agents can redo it
-        # cheaply, so rebuild it on the latest code instead of leaving a conflict for you.
-        git(["merge", "--abort"], q.root, check=False)
-        cleanup(q, t, delete_branch=True)
-        t["status"] = "queued"
-        t["attempts"] = "0"
-        log(t, f"{base} changed since this was built (overlapping work landed); "
-               "back in the queue to be rebuilt on the latest code and reviewed again")
+
+
+def ship(q):
+    """Owner only: merge everything that landed in staging into the base branch, if the tests
+    pass on the merged result."""
+    base = q.config()["base_branch"]
+    with queue_lock(q):
+        if not git(["branch", "--list", STAGING_BRANCH], q.root):
+            raise SignoffError("nothing has landed yet")
+        if int(git(["rev-list", "--count", f"{base}..{STAGING_BRANCH}"], q.root) or 0) == 0:
+            raise SignoffError(f"nothing new in {STAGING_BRANCH}")
+        owner_checkout_ready(q)
+        before = rev(q, base), rev(q, STAGING_BRANCH)
+    outcome, merged, output = try_merge(q, *before, f"Ship signoff work from {STAGING_BRANCH}", as_owner=True)
+    if outcome == "conflict":
+        raise SignoffError(f"{STAGING_BRANCH} conflicts with {base}; nothing changed")
+    if outcome == "red":
+        raise SignoffError(f"the tests fail when {STAGING_BRANCH} is merged into {base}, so nothing shipped. "
+                           f"Add a task to fix it, then ship again. Test output: {tail(output, 500)}")
+    with queue_lock(q):
+        owner_checkout_ready(q)
+        if (rev(q, base), rev(q, STAGING_BRANCH)) != before:
+            raise SignoffError("new work arrived while the tests ran, so nothing shipped; ship again")
+        git(["merge", "--ff-only", merged], q.root)
+        shipped = []
+        for t in q.all():
+            if t["status"] == "landed":
+                t["status"] = "shipped"
+                log(t, f"shipped into {base}")
+                q.save(t)
+                shipped.append(t)
+        return shipped
+
+
+def approve(q, tid):
+    base = q.config()["base_branch"]
+    with queue_lock(q):
+        t = q.load(tid)
+        require(t, "ready")
+        owner_checkout_ready(q)
+        before = rev(q, base), rev(q, t["branch"])
+    outcome, merged, output = try_merge(q, *before, f"Merge signoff #{t['id']}: {t['title']}", as_owner=True)
+    with queue_lock(q):
+        t = q.load(tid)
+        require(t, "ready")
+        owner_checkout_ready(q)
+        if (rev(q, base), rev(q, t["branch"])) != before:
+            raise SignoffError("something changed while the tests ran, so nothing merged; approve again")
+        if outcome == "conflict":
+            # Newer work landed on the base branch and overlaps this task. Agents can redo it
+            # cheaply, so rebuild it on the latest code instead of leaving a conflict for you.
+            back_for_rebuild(q, t, f"{base} changed since this was built (overlapping work landed); "
+                                   "back in the queue to be rebuilt on the latest code and reviewed again")
+            raise SignoffError(f"task #{t['id']} overlaps newer work on {base}; "
+                               "it's back in the queue to be rebuilt on the latest code")
+        if outcome == "red":
+            t = back_for_repair(q, t, before[0], base, output)
+            raise SignoffError(f"the tests fail when task #{t['id']} is merged into {base}, so nothing merged; "
+                               + ("it needs an answer from you" if t["status"] == "question"
+                                  else "it's back in the queue to be fixed"))
+        git(["merge", "--ff-only", merged], q.root)
+        cleanup(q, t)
+        t["status"] = "approved"
+        log(t, f"approved and merged into {base}")
         q.save(t)
-        raise SignoffError(f"task #{t['id']} overlaps newer work on {base}; "
-                           "it's back in the queue to be rebuilt on the latest code")
-    cleanup(q, t)
-    t["status"] = "approved"
-    log(t, f"approved and merged into {base}")
-    q.save(t)
-    return t
+        return t
 
 
 @locked
@@ -760,12 +886,12 @@ def build(q, t, agent=None):
     return submit(q, t["id"], f"built by {agent}: {tail(out, 400)}")
 
 
-def run_tests(q, t):
-    """Run the project's tests in the task's worktree. Returns (passed, output)."""
+def run_tests(q, cwd):
+    """Run the project's tests in a worktree. Returns (passed, output)."""
     cfg = q.config()
     minutes = cfg.get("timeout_minutes", 45)
     try:
-        p = subprocess.run(cfg["test_cmd"], shell=True, cwd=q.worktree_path(t), capture_output=True,
+        p = subprocess.run(cfg["test_cmd"], shell=True, cwd=cwd, capture_output=True,
                            text=True, timeout=minutes * 60)
     except subprocess.TimeoutExpired:
         return False, f"timed out after {minutes} minutes"
@@ -780,9 +906,13 @@ def review(q, tid, agent=None):
     require(t, "reviewing")
     test_output = None
     if cfg.get("test_cmd"):
-        ok, output = run_tests(q, t)
+        wt = q.worktree_path(t)
+        key = test_key(q, "HEAD", wt) if not git(["status", "--porcelain"], wt) else None
+        ok, output = run_tests(q, wt)
         if not ok:
             return verdict(q, tid, False, f"tests failed: {tail(output, 400)}")
+        if key:
+            remember_pass(q, key)
         test_output = output.strip()[-1500:]
     agent = agent or cfg["reviewer"]
     diff = git(["diff", f"{q.lane()}...{t['branch']}"], q.root)
