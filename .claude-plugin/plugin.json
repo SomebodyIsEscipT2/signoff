@@ -1,7 +1,7 @@
 {
   "name": "signoff",
   "displayName": "Signoff",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "An AI teammate that keeps working beside you: give it what you want and by when, and it builds, gets a second AI to review, fixes failures, asks you only when it must, and suggests what to do next. Nothing reaches your main branch without you.",
   "author": { "name": "VPoint Industries", "url": "https://vpointindu.com" },
   "license": "MIT",

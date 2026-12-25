@@ -14,6 +14,7 @@ description: Turn what the user wants done, and by when, into signoff tasks for 
    signoff add "<short title>" --done "<checkable done-when>" --goal "<context>" --due friday --priority high
    ```
    `--due` takes a date (2026-12-24), a weekday, `today`, `tomorrow` or `+3d`. The most urgent task is always built first.
+   If a task needs another task's work, add `--after <id>`: it waits until that work is in. Tasks without it can run at the same time.
 6. Show the list (`signoff list`). If the runner isn't going, offer `/signoff:start`.
 
 Ask the user first about anything only they can decide (pricing, naming, publishing). Small choices the builder can make itself; it asks if it gets stuck.
