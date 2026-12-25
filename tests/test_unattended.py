@@ -188,6 +188,36 @@ class Unattended(Base):
         self.so("daemon", "--interval", "0", "--cycles", "2", builder="builder_steps")
         self.assertEqual([self.status(1), self.status(2)], ["landed", "landed"])
 
+    def test_builder_and_reviewer_know_a_task_is_only_one_step(self):
+        self.so("init")
+        self.so("plan", "greeting please")
+        for role in ("builder", "reviewer"):
+            self.fake(f"{role}_saves", f"""
+                import sys, pathlib
+                pathlib.Path({str(self.tmp.name)!r}, "{role}.txt").write_text(sys.stdin.read())
+                pathlib.Path("hello.txt").write_text("x") if "{role}" == "builder" else None
+                print("VERDICT: PASS")
+            """)
+        self.so("run", "--max", "1", builder="builder_saves", reviewer="reviewer_saves")
+        for role in ("builder", "reviewer"):
+            prompt = (Path(self.tmp.name) / f"{role}.txt").read_text()
+            self.assertIn("only this step", prompt)
+            self.assertIn("#2 Add a license badge", prompt)
+            self.assertNotIn("Goal:\ngreeting please", prompt)
+            self.assertIn("greeting please", prompt)
+
+    def test_a_task_on_its_own_is_not_called_a_step(self):
+        self.init_and_add()
+        self.so("run", "--max", "1", builder="builder_echo")
+        self.assertNotIn("only this step", (Path(self.tmp.name) / "last_prompt.txt").read_text())
+
+    def test_when_nothing_changed_you_are_told_why(self):
+        self.fake("builder_already", "import sys; sys.stdin.read(); print('hello.txt was already there.')")
+        self.init_and_add()
+        self.so("run", "--max", "1", builder="builder_already")
+        self.assertEqual(self.status(1), "needs-you")
+        self.assertIn("hello.txt was already there", self.so("show", "1").stdout)
+
     def test_a_waiting_step_does_not_hold_up_other_work_and_a_dropped_one_lets_go(self):
         self.so("init")
         self.so("add", "Step 1", "--done", "d")

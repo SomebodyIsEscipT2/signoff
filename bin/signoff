@@ -812,14 +812,26 @@ def cleanup(q, t, delete_branch=False):
 
 # ---------- agents ----------
 
-def task_brief(t):
+def goal_text(q, t):
+    """The task's goal. For one step of a split request, the goal is the whole request, so say
+    which part is this task's; otherwise the first builder does every step."""
+    others = [o for o in q.all() if o["goal"] == t["goal"] and o["id"] != t["id"]
+              and o["status"] not in ("suggested", "dropped")]
+    if not others:
+        return f"Goal:\n{t['goal']}"
+    listed = "\n".join(f"- #{o['id']} {o['title']}" for o in others)
+    return (f"This is one step of a bigger request. The whole request, for context:\n{t['goal']}\n\n"
+            f"Do only this step: \"{t['title']}\". The other steps are separate tasks, so leave them alone:\n{listed}")
+
+
+def task_brief(q, t):
     notes = [h for h in t["history"] if "FAIL" in h or "sent back" in h or "needs you" in h]
     extra = ("\n\nEarlier attempts were sent back. Fix these points:\n" + "\n".join(f"- {n}" for n in notes[-3:])) if notes else ""
     conv = t.get("conversation") or []
     if conv:
         extra += "\n\nYou asked the owner, and they answered (follow their answers):\n" + "\n".join(f"- {c}" for c in conv[-6:])
     due = f"\n\nDeadline: {t['due']}" if t.get("due") else ""
-    return f"Task #{t['id']}: {t['title']}\n\nGoal:\n{t['goal']}\n\nDone when:\n{t['done_when']}{due}{extra}"
+    return f"Task #{t['id']}: {t['title']}\n\n{goal_text(q, t)}\n\nDone when:\n{t['done_when']}{due}{extra}"
 
 
 def build_prompt(q, t):
@@ -827,7 +839,7 @@ def build_prompt(q, t):
     test = f"\nRun the tests with `{cfg['test_cmd']}` before you finish." if cfg.get("test_cmd") else ""
     return f"""You are working UNATTENDED on one task from a queue. The owner is not watching.
 
-{task_brief(t)}
+{task_brief(q, t)}
 
 Rules:
 - Work only in the current directory. It is a git worktree on branch {t['branch']}.
@@ -854,7 +866,7 @@ Still fail it if the tests are missing, disabled, or don't cover "Done when".
 """
     return f"""You are reviewing work another AI did UNATTENDED. Be strict; a human approves only what you pass.
 
-{task_brief(t)}
+{task_brief(q, t)}
 
 The change (git diff {q.lane()}...{t['branch']}):
 ```diff
@@ -975,7 +987,7 @@ def build(q, t, agent=None):
         return block(q, t["id"], f"{agent} exited with code {code}: {tail(out, 300)}")
     commit_leftovers(q, t, agent)
     if commits_ahead(q, t) == 0:
-        return block(q, t["id"], f"{agent} finished but made no changes")
+        return block(q, t["id"], f"{agent} finished but made no changes. It said: {tail(out, 300)}")
     return submit(q, t["id"], f"built by {agent}: {tail(out, 400)}")
 
 
