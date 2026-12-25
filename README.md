@@ -18,7 +18,7 @@ Memory plugins help agents remember. signoff makes them **keep going and finish 
 - **Never waits for "continue".** `signoff daemon` keeps working, picks up again after usage limits, and survives restarts.
 - **Asks only when it must.** A question pauses one task, not the whole queue.
 - **Thinks ahead.** When it runs out of work, it proposes the next tasks from your goals.
-- **Works on several tasks at once.** Each worker builds in its own git worktree on its own branch; if two tasks touch the same code, the second is rebuilt on top of the first.
+- **Works on several tasks at once.** Each worker builds in its own git worktree on its own branch; if two tasks touch the same code, the second is rebuilt on top of the first. Steps split from one request run in order, each building on the last.
 - **Cross-vendor review.** The AI that wrote the code never grades it.
 - **You hold the last step.** Passing work collects in `signoff/staging`; `signoff ship` merges it into your branch, on your word only.
 - **Plain files.** Tasks are Markdown files in `.signoff/` (git ignores it).
@@ -48,6 +48,7 @@ The CLI works without Claude Code too:
 ```bash
 signoff init --test "npm test"
 signoff add "Add dark mode toggle" --done "Settings has a toggle that switches the theme class on <html>; tests pass" --due friday
+signoff add "Add a theme picker" --done "..." --after 3   # wait until task 3's work is in
 signoff daemon             # keep working forever (Ctrl+C to stop); 2 tasks at once by default
 signoff daemon --workers 3 # or more at once
 signoff autostart on       # macOS: start the runner at login and restart it if it stops
@@ -77,7 +78,8 @@ Prefer approving tasks one by one? `signoff init --no-auto-land`, then `signoff 
 - Suggested tasks never run until you accept them.
 - Every agent's full output is kept in `.signoff/logs/`; the runner's own log is `.signoff/runner.log` when autostarted.
 - A reviewer that doesn't end with a clear `VERDICT: PASS` counts as not passed.
-- Unattended runs use your Claude and Codex plan limits. When a limit hits, the runner waits (5 minutes, doubling up to an hour) and picks up again.
+- Unattended runs use your Claude and Codex plan limits. When a limit hits, the internet drops or an agent is signed out, the runner waits (5 minutes, doubling up to an hour) and picks up again. No task loses an attempt.
+- A test command or agent that runs past the time limit (45 minutes by default) is stopped, along with everything it started. Stopping the runner stops its agents too.
 - The runner only works while your computer is awake.
 
 ## Good to know

@@ -411,11 +411,20 @@ class SignoffTest(Base):
         self.assertEqual(len(titles), 2)
 
     def test_daemon_refuses_second_copy(self):
-        self.so("init")
-        (self.repo / ".signoff/daemon.pid").write_text(str(os.getppid()))
-        r = self.so("daemon", "--interval", "0", "--cycles", "1", check=False)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("already going", r.stderr)
+        self.init_and_add()
+        self.so("drop", "1")
+        env = dict(self.env, SIGNOFF_SUGGESTER_CMD=f"{sys.executable} {self.bin / 'planner_useless.py'}")
+        first = subprocess.Popen([sys.executable, CLI, "daemon"], cwd=self.repo, env=env, stdout=subprocess.DEVNULL)
+        try:
+            pid = self.repo / ".signoff/daemon.pid"
+            end = time.time() + 15
+            while not (pid.exists() and pid.read_text() == str(first.pid)) and time.time() < end:
+                time.sleep(0.05)
+            r = self.so("daemon", "--interval", "0", "--cycles", "1", check=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("already going", r.stderr)
+        finally:
+            first.terminate(); first.wait()
 
     def test_daemon_resumes_half_done_build_after_crash(self):
         self.init_and_add(manual=False)

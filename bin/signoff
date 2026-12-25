@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import secrets
@@ -23,18 +24,29 @@ from pathlib import Path
 
 STATUSES = ["suggested", "queued", "building", "reviewing", "ready", "landed", "question",
             "needs-you", "approved", "shipped", "dropped"]
-FIELDS = ["id", "title", "status", "attempts", "branch", "due", "priority", "created", "updated"]
+FIELDS = ["id", "title", "status", "attempts", "branch", "due", "priority", "after", "created", "updated"]
 PRIORITIES = {"high": 0, "normal": 1, "low": 2}
 MAX_ATTEMPTS = 5
 DIFF_LIMIT = 60000
 STAGING_BRANCH = "signoff/staging"
-LIMIT_PATTERNS = re.compile(r"usage limit|rate.?limit|limit reached|quota|too many requests|\b429\b|"
-                            r"out of credits|try again (later|in)", re.I)
+# Problems that would hit every task the same way. The runner waits for these instead of
+# spending the whole queue on them.
+PAUSE_REASONS = [
+    ("hit a usage limit", re.compile(
+        r"hit your [\w' -]*(limit|spend cap)|(usage|session|weekly|hour|spend) limit reached|usage limit|"
+        r"rate.?limit(_error|ed| reached| exceeded)|quota exceeded|exceeded your [\w ]*quota|"
+        r"too many requests|\b429\b|out of credits", re.I)),
+    ("isn't signed in", re.compile(
+        r"not logged in|run /login|claude auth login|codex login|oauth token (revoked|has expired)", re.I)),
+    ("lost its connection", re.compile(
+        r"unable to connect to api|connection (error|refused|lost)|stream disconnected|error sending request|"
+        r"ENOTFOUND|ECONNRE|ETIMEDOUT|could not resolve host|api error: 5\d\d|\boverloaded|at capacity", re.I)),
+]
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
-class UsageLimit(Exception):
-    """An agent hit its plan's usage limit; the runner should wait and retry."""
+class Paused(Exception):
+    """An agent can't work right now (plan limit, no internet, signed out). Wait and retry."""
 
 
 class SignoffError(Exception):
@@ -90,10 +102,46 @@ def locked(fn):
     return wrapper
 
 
+# ---------- running other programs ----------
+
+_running = set()  # agents and test commands in progress, so stopping the runner stops them too
+
+
+def stop_group(p):
+    """Stop a program and everything it started."""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (AttributeError, OSError):  # Windows, or already gone
+        with contextlib.suppress(OSError):
+            p.kill()
+
+
+def run_program(cmd, cwd, minutes, prompt=None, shell=False):
+    """Run cmd to the end. Returns (exit code, stdout, stderr); the code is None if it ran out
+    of time, and then nothing it started is left running."""
+    p = subprocess.Popen(cmd, cwd=cwd, shell=shell, text=True, encoding="utf-8", errors="replace",
+                         stdin=subprocess.DEVNULL if prompt is None else subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    _running.add(p)
+    try:
+        out, err = p.communicate(prompt, timeout=minutes * 60)
+        return p.returncode, out, err
+    except subprocess.TimeoutExpired:
+        stop_group(p)
+        out, err = p.communicate()
+        return None, out, err
+    except BaseException:  # Ctrl+C
+        stop_group(p)
+        p.wait()
+        raise
+    finally:
+        _running.discard(p)
+
+
 # ---------- git helpers ----------
 
 def git(args, cwd, check=True):
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and p.returncode != 0:
         raise SignoffError(f"git {' '.join(args)} failed: {p.stderr.strip() or p.stdout.strip()}")
     return p.stdout.strip()
@@ -257,18 +305,21 @@ class Queue:
         return (max(ids) + 1) if ids else 1
 
     @locked
-    def add(self, title, done_when, goal="", due="", priority="normal", status="queued"):
-        if not title.strip():
+    def add(self, title, done_when, goal="", due="", priority="normal", status="queued", after=""):
+        title = " ".join(title.split())  # it's stored on one line
+        if not title:
             raise SignoffError("a task needs a title")
         if not done_when.strip():
             raise SignoffError("a task needs a 'done when' so the reviewer can check it")
         if priority not in PRIORITIES:
             raise SignoffError(f"priority must be one of {', '.join(PRIORITIES)}")
+        if after:
+            after = self.load(after)["id"]
         tid = self.next_id()
         t = {
-            "id": str(tid), "title": title.strip(), "status": status, "attempts": "0",
+            "id": str(tid), "title": title, "status": status, "attempts": "0",
             "branch": f"signoff/{tid:03d}-{slugify(title)}", "due": parse_due(due),
-            "priority": priority, "created": now(), "updated": "",
+            "priority": priority, "after": str(after), "created": now(), "updated": "",
             "goal": goal.strip() or title.strip(), "done_when": done_when.strip(), "history": [],
             "conversation": [],
         }
@@ -279,8 +330,33 @@ class Queue:
     def queued(self):
         return sorted((t for t in self.all() if t["status"] == "queued"), key=sort_key)
 
+    def waiting_for(self, task):
+        """The id of the earlier step this task needs first, or "" if it can start."""
+        if not task.get("after"):
+            return ""
+        done = ["approved", "shipped", "dropped"] + (["landed"] if self.config().get("auto_land") else [])
+        try:
+            return "" if self.load(task["after"])["status"] in done else task["after"]
+        except SignoffError:  # its file was deleted
+            return ""
+
+    def startable(self):
+        return [t for t in self.queued() if not self.waiting_for(t)]
+
     def worktree_path(self, task):
         return self.wt_dir / f"{int(task['id']):03d}"
+
+
+# Only these headings split a task file. The same words inside your own text get a backslash.
+SECTION = r"## (?:Goal|Done when|Conversation|History)[ \t]*$"
+
+
+def protect(text):
+    return re.sub(rf"^(\\*{SECTION})", r"\\\1", text, flags=re.M | re.I)
+
+
+def unprotect(text):
+    return re.sub(rf"^\\(\\*{SECTION})", r"\1", text, flags=re.M | re.I)
 
 
 def parse_task(text):
@@ -292,14 +368,14 @@ def parse_task(text):
         if ":" in line:
             k, v = line.split(":", 1)
             t[k.strip()] = v.strip()
-    sections = re.split(r"^## ", m.group(2), flags=re.M)
+    sections = re.split(rf"^(?={SECTION})", m.group(2), flags=re.M | re.I)
     for s in sections:
         head, _, body = s.partition("\n")
-        head = head.strip().lower()
+        head = head.strip("# \t").lower()
         if head == "goal":
-            t["goal"] = body.strip()
+            t["goal"] = unprotect(body.strip())
         elif head == "done when":
-            t["done_when"] = body.strip()
+            t["done_when"] = unprotect(body.strip())
         elif head == "history":
             t["history"] = [l[2:] for l in body.strip().splitlines() if l.startswith("- ")]
         elif head == "conversation":
@@ -312,7 +388,7 @@ def render_task(t):
     hist = "\n".join(f"- {h}" for h in t["history"])
     conv = "\n".join(f"- {c}" for c in t.get("conversation", []))
     conv = f"\n## Conversation\n{conv}\n" if conv else ""
-    return (f"---\n{head}\n---\n## Goal\n{t['goal']}\n\n## Done when\n{t['done_when']}\n"
+    return (f"---\n{head}\n---\n## Goal\n{protect(t['goal'])}\n\n## Done when\n{protect(t['done_when'])}\n"
             f"{conv}\n## History\n{hist}\n")
 
 
@@ -332,7 +408,7 @@ def require(task, *statuses):
 def claim(q, tid=None):
     cfg = q.config()
     if tid is None:
-        queued = q.queued()
+        queued = q.startable()
         if not queued:
             return None
         t = queued[0]
@@ -341,8 +417,9 @@ def claim(q, tid=None):
         require(t, "queued")
     wt = q.worktree_path(t)
     if not ensure_lane(q):
-        raise SignoffError(f"{STAGING_BRANCH} can't take the latest {cfg['base_branch']} "
-                           "(they conflict); fix that first")
+        base = cfg["base_branch"]
+        raise SignoffError(f"new work can't start: {STAGING_BRANCH} and {base} conflict. To fix it, open "
+                           f"{staging_worktree(q)}, run `git merge {base}`, settle the conflicts and commit")
     base = q.lane()
     if not wt.exists():
         exists = git(["branch", "--list", t["branch"]], q.root)
@@ -713,6 +790,11 @@ def drop(q, tid):
     t = q.load(tid)
     if t["status"] == "approved":
         raise SignoffError("task is already approved")
+    if t["status"] in ("landed", "shipped"):
+        # Dropping it would only hide it: the change would still ship with everything else.
+        where = STAGING_BRANCH if t["status"] == "landed" else q.config()["base_branch"]
+        raise SignoffError(f"task #{t['id']} is already in {where}, so dropping it wouldn't remove the change. "
+                           f"Add a task to undo it: signoff add \"Undo #{t['id']}\" --done \"...\"")
     cleanup(q, t, delete_branch=True)
     t["status"] = "dropped"
     log(t, "dropped")
@@ -816,21 +898,29 @@ def run_agent(cmd, prompt, cwd, timeout_min):
         os.close(fd)
         cmd = cmd[:-1] + ["-o", last_file, cmd[-1]]
     try:
-        p = subprocess.run(cmd, input=prompt, cwd=cwd, capture_output=True, text=True,
-                           timeout=timeout_min * 60)
+        code, stdout, stderr = run_program(cmd, cwd, timeout_min, prompt)
     except FileNotFoundError:
         return 127, f"command not found: {cmd[0]}"
-    except subprocess.TimeoutExpired:
-        return 124, f"timed out after {timeout_min} minutes"
     finally:
         final = ""
         if last_file:
             final = Path(last_file).read_text() if Path(last_file).exists() else ""
             Path(last_file).unlink(missing_ok=True)
-    out = final.strip() or (p.stdout or "")
-    if p.returncode and p.stderr:
-        out += "\n" + p.stderr
-    return p.returncode, out
+    if code is None:
+        return 124, f"timed out after {timeout_min} minutes"
+    out = final.strip() or stdout
+    if code and stderr:
+        out += "\n" + stderr
+    return code, out
+
+
+def pause_reason(code, out):
+    """Why the runner should wait, or "" if this failure is only about this task. Agents put
+    such errors last; earlier lines can be the task itself talking about rate limits."""
+    if code in (0, 124, 127):
+        return ""
+    last = "\n".join([l for l in out.replace("\u2019", "'").splitlines() if l.strip()][-3:])
+    return next((f"{reason}: {tail(last, 200)}" for reason, pattern in PAUSE_REASONS if pattern.search(last)), "")
 
 
 def tail(text, n=600):
@@ -859,15 +949,18 @@ def build(q, t, agent=None):
                           q.worktree_path(t), cfg.get("timeout_minutes", 45))
     t = q.load(t["id"])
     save_log(q, t, f"build-{agent}", out)
-    if code != 0 and LIMIT_PATTERNS.search(out):
+    if t["status"] != "building":  # you dropped it meanwhile; its worktree is gone
+        return t
+    why = pause_reason(code, out)
+    if why:
         wt = q.worktree_path(t)
         git(["reset", "--hard"], wt, check=False)
         git(["clean", "-fd"], wt, check=False)
         t["status"] = "queued"
         t["attempts"] = str(max(0, int(t["attempts"]) - 1))
-        log(t, f"{agent} hit a usage limit; will retry when it resets")
+        log(t, f"{agent} {why.split(':')[0]}; will retry")
         q.save(t)
-        raise UsageLimit(tail(out, 200))
+        raise Paused(why)
     m = re.search(r"^\s*QUESTION:\s*(?!<one)(.+)", out, re.M)
     if m:
         wt = q.worktree_path(t)
@@ -890,12 +983,10 @@ def run_tests(q, cwd):
     """Run the project's tests in a worktree. Returns (passed, output)."""
     cfg = q.config()
     minutes = cfg.get("timeout_minutes", 45)
-    try:
-        p = subprocess.run(cfg["test_cmd"], shell=True, cwd=cwd, capture_output=True,
-                           text=True, timeout=minutes * 60)
-    except subprocess.TimeoutExpired:
-        return False, f"timed out after {minutes} minutes"
-    return p.returncode == 0, p.stdout + p.stderr
+    code, out, err = run_program(cfg["test_cmd"], cwd, minutes, shell=True)
+    if code is None:
+        return False, f"{out + err}\ntimed out after {minutes} minutes"
+    return code == 0, out + err
 
 
 def review(q, tid, agent=None):
@@ -920,8 +1011,9 @@ def review(q, tid, agent=None):
         diff = diff[:DIFF_LIMIT] + "\n... (diff cut off; read the files for the rest)"
     code, out = run_agent(agent_command(agent, "reviewer", cfg), review_prompt(q, t, diff, test_output),
                           q.worktree_path(t), cfg.get("timeout_minutes", 45))
-    if code != 0 and LIMIT_PATTERNS.search(out):
-        raise UsageLimit(tail(out, 200))
+    why = pause_reason(code, out)
+    if why:
+        raise Paused(why)
     lines = [l.strip() for l in out.strip().splitlines() if l.strip()]
     last = lines[-1] if lines else ""
     if code != 0 or not re.fullmatch(r"\**VERDICT:\s*(PASS|FAIL)\**", last, re.I):
@@ -936,7 +1028,7 @@ def run(q, max_tasks=3, dry_run=False):
     """Work through the queue unattended. Returns the morning report text."""
     done = []
     for _ in range(max_tasks):
-        nxt = q.queued()
+        nxt = q.startable()
         if not nxt:
             break
         if dry_run:
@@ -944,7 +1036,7 @@ def run(q, max_tasks=3, dry_run=False):
             break
         try:
             t = work_one(q)
-        except UsageLimit:
+        except Paused:
             break
         if t:
             done.append(t)
@@ -957,9 +1049,9 @@ def work_one(q):
     pending = [t for t in q.all() if t["status"] == "reviewing"]
     if pending:
         return review(q, pending[0]["id"])
-    if not q.queued():
-        return None
     t = claim(q)
+    if not t:
+        return None
     t = build(q, t)
     if t["status"] == "reviewing":
         t = review(q, t["id"])
@@ -996,8 +1088,9 @@ def suggest(q, limit=3):
     cwd = staging_worktree(q) if cfg.get("auto_land") and staging_worktree(q).exists() else q.root
     code, out = run_agent(agent_command(agent, "suggester", cfg), suggest_prompt(q), cwd,
                           cfg.get("timeout_minutes", 45))
-    if code != 0 and LIMIT_PATTERNS.search(out):
-        raise UsageLimit(tail(out, 200))
+    why = pause_reason(code, out)
+    if why:
+        raise Paused(why)
     made = []
     existing = {t["title"].lower() for t in q.all()}
     for m in re.finditer(r"^\s*TASK:\s*(.+?)\s*\|\s*(.+?)\s*(?:\|\s*(high|normal|low))?\s*$", out, re.M | re.I):
@@ -1026,11 +1119,20 @@ def write_state(q, state):
 
 
 def pid_alive(pid):
+    """Is this still a signoff process? After a crash or reboot the number may belong to
+    some other program."""
     try:
+        if pid <= 0:
+            return False
         os.kill(pid, 0)
-        return True
     except (OSError, ValueError):
         return False
+    try:
+        p = subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
+                           errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return p.returncode != 0 or "signoff" in p.stdout
 
 
 @locked
@@ -1058,7 +1160,7 @@ def idle_wait(q, seconds):
     end = time.time() + seconds
     while time.time() < end:
         time.sleep(min(2, max(0, end - time.time())))
-        if any(t["status"] in ("queued", "reviewing") for t in q.all()):
+        if q.startable() or any(t["status"] == "reviewing" for t in q.all()):
             return
 
 
@@ -1082,7 +1184,17 @@ def daemon(q, interval=60, max_cycles=None, workers=None, say=lambda m: print(m,
                 t["attempts"] = str(max(0, int(t["attempts"]) - 1))
                 log(t, "runner restarted; rebuilding")
                 q.save(t)
+    def stop_now(*_):
+        for p in list(_running):
+            stop_group(p)
+        with contextlib.suppress(OSError):
+            lock.unlink()
+        os._exit(143)  # half-done builds are picked up at the next start
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, stop_now)
     backoff = 0
+    last_problem = ""
     paused_until = 0.0
     cycles = 0
     running = {}  # task id -> future
@@ -1109,13 +1221,13 @@ def daemon(q, interval=60, max_cycles=None, workers=None, say=lambda m: print(m,
                     t = fut.result()
                     backoff = 0
                     say(f"#{t['id']} {t['title']}: {t['status']}")
-                except UsageLimit as e:
+                except Paused as e:
                     backoff = min(max(backoff * 2, 300), 3600)
                     paused_until = time.time() + backoff
                     set_paused(paused_until)
-                    say(f"usage limit hit; no new work for {backoff // 60} min ({e})")
+                    say(f"paused for {backoff // 60} min: an agent {e}")
                     if backoff == 300:
-                        notify("signoff is paused", "Usage limit reached. It will pick up again on its own.")
+                        notify("signoff is paused", f"An agent {e}. It will try again on its own.")
                 except SignoffError as e:
                     say(f"#{tid} problem: {e}")
                     notify("signoff runner hit a problem", str(e))
@@ -1151,9 +1263,12 @@ def daemon(q, interval=60, max_cycles=None, workers=None, say=lambda m: print(m,
                         break
                     say(f"#{t['id']} {t['title']}: {'reviewing' if t['status'] == 'reviewing' else 'building'}")
                     running[t["id"]] = pool.submit(run_task, q, t)
+                last_problem = ""
             except SignoffError as e:
-                say(f"problem: {e}")
-                notify("signoff runner hit a problem", str(e))
+                if str(e) != last_problem:  # say it once, not on every check
+                    say(f"problem: {e}")
+                    notify("signoff runner hit a problem", str(e))
+                last_problem = str(e)
 
             # 5. nothing to do at all: suggest next work (not too often)
             if not running:
@@ -1162,18 +1277,18 @@ def daemon(q, interval=60, max_cycles=None, workers=None, say=lambda m: print(m,
                 waiting = [x for x in q.all() if x["status"] == "suggested"]
                 last = state.get("last_suggest", 0)
                 every = float(cfg.get("suggest_every_hours", 4)) * 3600
-                if cfg.get("suggest_when_idle", True) and not waiting and time.time() - last >= every:
+                if cfg.get("suggest_when_idle", True) and not waiting and not q.queued() and time.time() - last >= every:
                     state = read_state(q)
                     state["last_suggest"] = time.time()
                     write_state(q, state)
                     try:
                         made = suggest(q)
                         say(f"queue empty; suggested {len(made)} task(s)")
-                    except UsageLimit as e:
-                        say(f"usage limit hit while suggesting ({e})")
+                    except Paused as e:
+                        say(f"no suggestions for now: an agent {e}")
                     continue
                 if max_cycles is None or cycles < max_cycles:
-                    idle_wait(q, interval)
+                    time.sleep(interval) if last_problem else idle_wait(q, interval)
                 continue
 
             # 6. wait for a worker to finish (or check for new work now and then)
@@ -1289,8 +1404,9 @@ def plan(q, text, due=""):
                           cwd, cfg.get("timeout_minutes", 45))
     made = []
     for m in re.finditer(r"^\s*TASK:\s*(.+?)\s*\|\s*(.+?)\s*(?:\|\s*(high|normal|low))?\s*$", out, re.M | re.I):
+        # The steps come in build order, so each one waits until the step before it is in.
         made.append(q.add(m.group(1).strip(), m.group(2).strip(), goal=text, due=due,
-                          priority=(m.group(3) or "normal").lower()))
+                          priority=(m.group(3) or "normal").lower(), after=made[-1]["id"] if made else ""))
         if len(made) >= 8:
             break
     if not made:
@@ -1672,7 +1788,8 @@ def print_task(t, as_json=False, q=None):
             d["worktree"] = str(q.worktree_path(t))
         print(json.dumps(d, indent=2))
     else:
-        print(f"#{t['id']} [{t['status']}] {t['title']}")
+        wait = q.waiting_for(t) if q and t["status"] == "queued" else ""
+        print(f"#{t['id']} [{t['status']}] {t['title']}" + (f" (waiting for #{wait})" if wait else ""))
 
 
 def main(argv=None):
@@ -1691,6 +1808,7 @@ def main(argv=None):
     p.add_argument("--goal", default="")
     p.add_argument("--due", default="", help="deadline: 2026-12-24, friday, tomorrow, +3d")
     p.add_argument("--priority", default="normal", choices=list(PRIORITIES))
+    p.add_argument("--after", default="", metavar="ID", help="wait until this task's work is in")
 
     p = sub.add_parser("list", help="list tasks"); p.add_argument("--status", choices=STATUSES)
     p.add_argument("--all", action="store_true", help="include approved and dropped")
@@ -1772,12 +1890,12 @@ def main(argv=None):
             return 0
         q = Queue.find()
         if a.cmd == "add":
-            t = q.add(a.title, a.done, a.goal, a.due, a.priority); print_task(t)
+            t = q.add(a.title, a.done, a.goal, a.due, a.priority, after=a.after); print_task(t)
         elif a.cmd == "list":
             for t in q.all():
                 if (a.status and t["status"] != a.status) or (not a.all and not a.status and t["status"] in ("approved", "dropped")):
                     continue
-                print_task(t)
+                print_task(t, q=q)
         elif a.cmd == "status":
             c = summary_line(q); print(", ".join(f"{s}: {c[s]}" for s in STATUSES if c[s]) or "empty")
         elif a.cmd == "show":
